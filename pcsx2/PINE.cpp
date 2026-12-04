@@ -502,6 +502,7 @@ namespace PINEServer
 
 		const auto op = static_cast<ProbeOpcode>(command.front());
 		const auto args = command.subspan(1);
+		const bool tracing = SPU2::GetProbeMixerSettings().tap == SPU2::ProbeTap::MixTrace;
 		switch (op)
 		{
 			case ProbeOpcode::ReadIOP32:
@@ -533,7 +534,7 @@ namespace PINEServer
 				return true;
 			case ProbeOpcode::SetVoiceMask:
 			{
-				if (args.size() != 8)
+				if (tracing || args.size() != 8)
 					return false;
 				const u64 mask = ReadProbeValue<u64>(args);
 				if (mask & ~SPU2::PROBE_ALL_VOICES)
@@ -542,7 +543,7 @@ namespace PINEServer
 				return true;
 			}
 			case ProbeOpcode::SetPCMTap:
-				if (args.size() != 1 || args.front() > static_cast<u8>(SPU2::ProbeTap::Core1Wet))
+				if (tracing || args.size() != 1 || args.front() > static_cast<u8>(SPU2::ProbeTap::Core1Wet))
 					return false;
 				SPU2::SetProbeTap(static_cast<SPU2::ProbeTap>(args.front()));
 				return true;
@@ -565,7 +566,7 @@ namespace PINEServer
 				return true;
 			}
 			case ProbeOpcode::SetReverbReturns:
-				if (args.size() != 1 || args.front() > 3)
+				if (tracing || args.size() != 1 || args.front() > 3)
 					return false;
 				SPU2::SetProbeReverbReturns(args.front());
 				return true;
@@ -588,6 +589,39 @@ namespace PINEServer
 					AppendProbeValue(reply, event.id);
 					AppendProbeValue(reply, event.key_on);
 				}
+				return true;
+			}
+			case ProbeOpcode::StartMixTrace:
+			{
+				const SPU2::ProbeMixerSettings settings = SPU2::GetProbeMixerSettings();
+				if (args.size() != 4 || settings.tap != SPU2::ProbeTap::Off ||
+					settings.voice_mask != SPU2::PROBE_ALL_VOICES || settings.reverb_returns != 3 ||
+					ReadProbeValue<u32>(args) != VMManager::GetCurrentCRC())
+					return false;
+				AppendProbeValue<u32>(reply, 1); // Mix schema version.
+				AppendProbeValue(reply, SPU2::StartProbeMixTrace());
+				AppendProbeValue(reply, SPU2::GetConsoleSampleRate());
+				return true;
+			}
+			case ProbeOpcode::ReadMixTrace:
+			{
+				if (args.size() != 8)
+					return false;
+				const u32 epoch = ReadProbeValue<u32>(args);
+				const u32 count = ReadProbeValue<u32>(args, 4);
+				if (count > 2048)
+					return false;
+				std::array<SPU2::ProbeMixFrame, 2048> frames;
+				SPU2::ProbePCMRead result;
+				if (!SPU2::ReadProbeMixTrace(epoch, std::span(frames).first(count), result))
+					return false;
+				AppendProbeValue(reply, epoch);
+				AppendProbeValue(reply, result.first_tick);
+				AppendProbeValue(reply, result.frames);
+				AppendProbeValue(reply, result.dropped);
+				for (const auto& frame : std::span(frames).first(result.frames))
+					for (s32 sample : frame)
+						AppendProbeValue(reply, sample);
 				return true;
 			}
 			case ProbeOpcode::ReadSPU2RAM:
@@ -712,7 +746,7 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::ReadVoiceEvents))
+				command.front() <= static_cast<u8>(ProbeOpcode::ReadMixTrace))
 			{
 				used_probe = used_probe || VMManager::HasValidVM();
 				res = ParseProbeCommand(command);

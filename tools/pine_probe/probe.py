@@ -180,6 +180,23 @@ def number(arg):
     return int(arg, 0)
 
 
+def open_socket(slot, socket_path=None):
+    if os.name == "nt":
+        sock = socket.create_connection(("127.0.0.1", slot), timeout=2)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    else:
+        directory = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+        name = "pcsx2.sock" if slot == 28011 else f"pcsx2.sock.{slot}"
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(2)
+        try:
+            sock.connect(socket_path or os.path.join(directory, name))
+        except OSError:
+            sock.close()
+            raise
+    return sock
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--slot", type=int, default=28011)
@@ -203,16 +220,7 @@ def main():
     if args.command == "capture" and not 0 <= args.voices <= ALL_VOICES:
         parser.error("--voices must be a 48-bit unsigned mask")
 
-    if os.name == "nt":
-        sock = socket.create_connection(("127.0.0.1", args.slot), timeout=2)
-    else:
-        directory = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-        name = "pcsx2.sock" if args.slot == 28011 else f"pcsx2.sock.{args.slot}"
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(2)
-        sock.connect(args.socket or os.path.join(directory, name))
-
-    with sock:
+    with open_socket(args.slot, args.socket) as sock:
         probe = Probe(sock)
         if args.command == "snapshot":
             print(json.dumps(probe.snapshot(), indent=2))

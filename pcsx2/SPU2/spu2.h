@@ -6,6 +6,7 @@
 #include "SaveState.h"
 #include "IopCounters.h"
 
+#include <array>
 #include <memory>
 #include <span>
 
@@ -72,6 +73,7 @@ enum class ProbeTap : u8
 	Final,
 	Core0Wet,
 	Core1Wet,
+	MixTrace,
 };
 
 struct ProbeMixerSettings
@@ -87,6 +89,9 @@ struct ProbePCMRead
 	u32 frames;
 	u32 dropped;
 };
+
+// Stereo pairs, in wire order. Internal buses retain their full signed precision.
+using ProbeMixFrame = std::array<s32, 12>;
 
 struct ProbeVoiceEvent
 {
@@ -107,6 +112,9 @@ void SetProbeReverbReturns(u8 mask);
 void SetProbeTap(ProbeTap tap);
 ProbePCMRead ReadProbePCM(s16* dst, u32 frames);
 void PushProbePCM(s16 left, s16 right);
+u32 StartProbeMixTrace();
+bool ReadProbeMixTrace(u32 epoch, std::span<ProbeMixFrame> dst, ProbePCMRead& result);
+void PushProbeMixTrace(const ProbeMixFrame& frame);
 void ResetProbe();
 void RecordProbeKeyEvent(u32 core, u32 voice, bool key_on);
 std::span<const ProbeVoiceEvent> GetProbeVoiceEvents();
