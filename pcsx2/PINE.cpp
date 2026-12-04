@@ -3,16 +3,26 @@
 
 #include "BuildVersion.h"
 #include "Common.h"
+#include "Counters.h"
+#include "IopMem.h"
 #include "Host.h"
 #include "Elfheader.h"
+#include "R3000A.h"
 #include "SaveState.h"
+#include "SPU2/defs.h"
+#include "SPU2/spu2.h"
 #include "PINE.h"
 #include "VMManager.h"
 #include "vtlb.h"
 #include "common/Error.h"
 #include "common/Threading.h"
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <span>
@@ -197,7 +207,7 @@ namespace PINEServer
 
 	// Thread used to relay IPC commands.
 	void MainLoop();
-	void ClientLoop();
+	void ClientLoop(bool& used_probe);
 
 	/**
 	 * Internal function, Parses an IPC command.
@@ -412,6 +422,232 @@ bool PINEServer::AcceptClient()
 	return true;
 }
 
+namespace PINEServer
+{
+	template <typename T>
+	static T ReadProbeValue(std::span<const u8> bytes, size_t offset = 0)
+	{
+		T value;
+		std::memcpy(&value, bytes.data() + offset, sizeof(value));
+		return value;
+	}
+
+	template <typename T>
+	static void AppendProbeValue(std::vector<u8>& reply, T value)
+	{
+		const size_t offset = reply.size();
+		reply.resize(offset + sizeof(value));
+		std::memcpy(reply.data() + offset, &value, sizeof(value));
+	}
+
+	static void AppendReverbState(std::vector<u8>& reply, const V_Reverb& rv)
+	{
+		for (const u32 value : {rv.APF1_SIZE, rv.APF2_SIZE, rv.SAME_L_SRC, rv.SAME_R_SRC, rv.DIFF_L_SRC,
+				 rv.DIFF_R_SRC, rv.SAME_L_DST, rv.SAME_R_DST, rv.DIFF_L_DST, rv.DIFF_R_DST, rv.COMB1_L_SRC,
+				 rv.COMB1_R_SRC, rv.COMB2_L_SRC, rv.COMB2_R_SRC, rv.COMB3_L_SRC, rv.COMB3_R_SRC, rv.COMB4_L_SRC,
+				 rv.COMB4_R_SRC, rv.APF1_L_DST, rv.APF1_R_DST, rv.APF2_L_DST, rv.APF2_R_DST})
+			AppendProbeValue(reply, value);
+		for (const s16 value : {rv.IN_COEF_L, rv.IN_COEF_R, rv.APF1_VOL, rv.APF2_VOL, rv.IIR_VOL, rv.WALL_VOL,
+				 rv.COMB1_VOL, rv.COMB2_VOL, rv.COMB3_VOL, rv.COMB4_VOL})
+			AppendProbeValue(reply, value);
+	}
+
+	static void AppendSPU2Snapshot(std::vector<u8>& reply)
+	{
+		const SPU2::ProbeMixerSettings probe = SPU2::GetProbeMixerSettings();
+		AppendProbeValue<u16>(reply, 1); // Wire layout version.
+		AppendProbeValue<u32>(reply, SPU2::GetConsoleSampleRate());
+		AppendProbeValue<u32>(reply, g_FrameCount);
+		AppendProbeValue(reply, Cycles);
+		AppendProbeValue(reply, probe.voice_mask);
+		AppendProbeValue(reply, probe.reverb_returns);
+		AppendProbeValue(reply, static_cast<u8>(probe.tap));
+		for (const V_Core& core : Cores)
+		{
+			for (const u32 value : {core.KeyOn, core.KeyOff, core.Regs.VMIXL, core.Regs.VMIXR, core.Regs.VMIXEL,
+					 core.Regs.VMIXER, core.Regs.ENDX, core.EffectsStartA, core.EffectsEndA, core.RevbSampleBufPos})
+				AppendProbeValue(reply, value);
+			AppendProbeValue(reply, core.Regs.ATTR);
+			AppendProbeValue(reply, core.Regs.MMIX);
+			AppendProbeValue<u8>(reply, core.FxEnable);
+			AppendProbeValue<u8>(reply, core.Mute);
+			for (const s32 value : {core.FxVol.Left, core.FxVol.Right, core.MasterVol.Left.Value,
+					 core.MasterVol.Right.Value, core.InpVol.Left, core.InpVol.Right, core.ExtVol.Left, core.ExtVol.Right})
+				AppendProbeValue(reply, value);
+			AppendReverbState(reply, core.Revb);
+
+			for (u32 i = 0; i < V_Core::NumVoices; i++)
+			{
+				const V_Voice& voice = core.Voices[i];
+				const V_VoiceGates& gates = core.VoiceGates[i];
+				for (const u32 value : {voice.StartA, voice.LoopStartA, voice.NextA, voice.ADSR.Counter})
+					AppendProbeValue(reply, value);
+				for (const s32 value : {voice.Volume.Left.Value, voice.Volume.Right.Value, voice.ADSR.Value, voice.SP, voice.OutX})
+					AppendProbeValue(reply, value);
+				for (const u16 value : {voice.Pitch, voice.ADSR.regADSR1, voice.ADSR.regADSR2, voice.Volume.Left.Reg_VOL,
+						 voice.Volume.Right.Reg_VOL})
+					AppendProbeValue(reply, value);
+				AppendProbeValue(reply, voice.ADSR.Phase);
+				AppendProbeValue<u8>(reply, (gates.DryL != 0) | ((gates.DryR != 0) << 1) |
+												((gates.WetL != 0) << 2) | ((gates.WetR != 0) << 3));
+				AppendProbeValue<u8>(reply, static_cast<u8>(voice.Noise) | (voice.Modulated << 1));
+			}
+		}
+	}
+
+	static bool ExecuteProbeCommand(std::span<const u8> command, std::vector<u8>& reply)
+	{
+		if (!VMManager::HasValidVM())
+			return false;
+
+		const auto op = static_cast<ProbeOpcode>(command.front());
+		const auto args = command.subspan(1);
+		switch (op)
+		{
+			case ProbeOpcode::ReadIOP32:
+			case ProbeOpcode::WriteIOP32:
+			{
+				if (args.size() != (op == ProbeOpcode::ReadIOP32 ? 4 : 8))
+					return false;
+				const u32 address = ReadProbeValue<u32>(args);
+				const u32 offset = address & 0x1fffffff;
+				// Physical RAM and its KSEG0/KSEG1 aliases; exclude device registers.
+				if ((address & 3) || offset >= Ps2MemSize::ExposedIopRam ||
+					(address >= 0x20000000 && (address < 0x80000000 || address >= 0xc0000000)))
+					return false;
+				if (op == ProbeOpcode::ReadIOP32)
+					AppendProbeValue(reply, iopMemRead32(offset));
+				else
+				{
+					const u32 value = ReadProbeValue<u32>(args, 4);
+					if (!iopMemSafeWriteBytes(offset, &value, sizeof(value)))
+						return false;
+					psxCpu->Clear(offset, 1);
+				}
+				return true;
+			}
+			case ProbeOpcode::SPU2Snapshot:
+				if (!args.empty())
+					return false;
+				AppendSPU2Snapshot(reply);
+				return true;
+			case ProbeOpcode::SetVoiceMask:
+			{
+				if (args.size() != 8)
+					return false;
+				const u64 mask = ReadProbeValue<u64>(args);
+				if (mask & ~SPU2::PROBE_ALL_VOICES)
+					return false;
+				SPU2::SetProbeVoiceMask(mask);
+				return true;
+			}
+			case ProbeOpcode::SetPCMTap:
+				if (args.size() != 1 || args.front() > static_cast<u8>(SPU2::ProbeTap::Core1Wet))
+					return false;
+				SPU2::SetProbeTap(static_cast<SPU2::ProbeTap>(args.front()));
+				return true;
+			case ProbeOpcode::ReadPCM:
+			{
+				if (args.size() != 4)
+					return false;
+				const u32 count = ReadProbeValue<u32>(args);
+				if (!count || count > 4096)
+					return false;
+				std::array<s16, 4096 * 2> pcm;
+				const SPU2::ProbePCMRead result = SPU2::ReadProbePCM(pcm.data(), count);
+				AppendProbeValue(reply, result.first_tick);
+				AppendProbeValue(reply, result.frames);
+				AppendProbeValue(reply, result.dropped);
+				const size_t pos = reply.size();
+				const size_t size = result.frames * 2 * sizeof(s16);
+				reply.resize(pos + size);
+				std::memcpy(reply.data() + pos, pcm.data(), size);
+				return true;
+			}
+			case ProbeOpcode::SetReverbReturns:
+				if (args.size() != 1 || args.front() > 3)
+					return false;
+				SPU2::SetProbeReverbReturns(args.front());
+				return true;
+			case ProbeOpcode::ReadVoiceEvents:
+			{
+				if (!args.empty())
+					return false;
+				const auto events = SPU2::GetProbeVoiceEvents();
+				AppendProbeValue<u32>(reply, static_cast<u32>(events.size()));
+				AppendProbeValue(reply, SPU2::GetProbeLostVoiceEvents());
+				for (const SPU2::ProbeVoiceEvent& event : events)
+				{
+					AppendProbeValue(reply, event.tick);
+					AppendProbeValue(reply, event.ssa);
+					AppendProbeValue(reply, event.gain_left);
+					AppendProbeValue(reply, event.gain_right);
+					AppendProbeValue(reply, event.pitch);
+					AppendProbeValue(reply, event.adsr1);
+					AppendProbeValue(reply, event.adsr2);
+					AppendProbeValue(reply, event.id);
+					AppendProbeValue(reply, event.key_on);
+				}
+				return true;
+			}
+			case ProbeOpcode::ReadSPU2RAM:
+			{
+				if (args.size() != 8)
+					return false;
+				const u32 address = ReadProbeValue<u32>(args);
+				const u32 words = ReadProbeValue<u32>(args, 4);
+				if (address >= 0x100000 || !words || words > 32768 || words > 0x100000 - address)
+					return false;
+				const size_t pos = reply.size();
+				const size_t bytes = words * sizeof(s16);
+				reply.resize(pos + bytes);
+				std::memcpy(reply.data() + pos, GetMemPtr(address), bytes);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	static IPCBuffer ParseProbeCommand(std::span<const u8> command)
+	{
+		if (command.size() > 9 || !VMManager::HasValidVM())
+			return {5, MakeFailIPC(s_ret_buffer)};
+
+		struct Request
+		{
+			std::mutex mutex;
+			std::condition_variable completed;
+			bool done = false;
+			bool cancelled = false;
+			bool ok = false;
+			std::vector<u8> reply = std::vector<u8>(5);
+		};
+		auto request = std::make_shared<Request>();
+		Host::RunOnCPUThread([request, bytes = std::vector<u8>(command.begin(), command.end())] {
+			const std::lock_guard lock(request->mutex);
+			if (request->cancelled || s_end.load(std::memory_order_acquire))
+				return;
+			request->ok = ExecuteProbeCommand(bytes, request->reply);
+			request->done = true;
+			request->completed.notify_one();
+		});
+
+		// The emulation thread may be stopping PINE and waiting to join this thread.
+		std::unique_lock lock(request->mutex);
+		if (!request->completed.wait_for(lock, std::chrono::milliseconds(250), [&request] { return request->done; }))
+		{
+			request->cancelled = true;
+			return {5, MakeFailIPC(s_ret_buffer)};
+		}
+		if (!request->ok)
+			return {5, MakeFailIPC(s_ret_buffer)};
+
+		const u32 size = static_cast<u32>(request->reply.size());
+		MakeOkIPC(request->reply, size);
+		return {static_cast<int>(size), std::move(request->reply)};
+	}
+} // namespace PINEServer
+
 void PINEServer::MainLoop()
 {
 	Threading::SetNameOfCurrentThread("PINE Server");
@@ -421,14 +657,17 @@ void PINEServer::MainLoop()
 		if (!AcceptClient())
 			continue;
 
-		ClientLoop();
+		bool used_probe = false;
+		ClientLoop(used_probe);
+		if (used_probe)
+			Host::RunOnCPUThread([] { SPU2::ResetProbe(); });
 
 		Console.WriteLn("PINE: Client disconnected.");
 		safe_close_portable(s_msgsock);
 	}
 }
 
-void PINEServer::ClientLoop()
+void PINEServer::ClientLoop(bool& used_probe)
 {
 	while (!s_end.load(std::memory_order_acquire))
 	{
@@ -442,7 +681,7 @@ void PINEServer::ClientLoop()
 		// socket datagram splittage, we continue to read
 		while (receive_length < end_length)
 		{
-			const auto tmp_length = read_portable(s_msgsock, &ipc_buffer_span[receive_length], MAX_IPC_SIZE - receive_length);
+			const auto tmp_length = read_portable(s_msgsock, &ipc_buffer_span[receive_length], end_length - receive_length);
 
 			// we recreate the socket if an error happens
 			if (tmp_length <= 0)
@@ -471,11 +710,23 @@ void PINEServer::ClientLoop()
 		// disconnects
 		if (receive_length != 0)
 		{
-			res = ParseCommand(ipc_buffer_span.subspan(4), s_ret_buffer, (u32)end_length - 4);
+			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
+			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
+				command.front() <= static_cast<u8>(ProbeOpcode::ReadVoiceEvents))
+			{
+				used_probe = used_probe || VMManager::HasValidVM();
+				res = ParseProbeCommand(command);
+			}
+			else
+				res = ParseCommand(command, s_ret_buffer, static_cast<u32>(command.size()));
 
-			// if we cannot send back our answer restart the socket
-			if (write_portable(s_msgsock, res.buffer.data(), res.size) < 0)
-				return;
+			for (int sent = 0; sent < res.size;)
+			{
+				const auto count = write_portable(s_msgsock, res.buffer.data() + sent, res.size - sent);
+				if (count <= 0)
+					return;
+				sent += static_cast<int>(count);
+			}
 		}
 	}
 }

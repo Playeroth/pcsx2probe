@@ -27,6 +27,119 @@ PcmCacheEntry pcm_cache_data[pcm_BlockCount];
 int g_counter_cache_hits = 0;
 int g_counter_cache_misses = 0;
 int g_counter_cache_ignores = 0;
+
+namespace
+{
+	constexpr u32 PROBE_PCM_CAPACITY = 1 << 18;
+	SPU2::ProbeMixerSettings s_probe_settings;
+	std::array<std::array<s16, 2>, PROBE_PCM_CAPACITY> s_probe_pcm{};
+	u32 s_probe_read = 0;
+	u32 s_probe_size = 0;
+	u32 s_probe_first_tick = 0;
+	u32 s_probe_next_tick = 0;
+	u32 s_probe_dropped = 0;
+	std::array<SPU2::ProbeVoiceEvent, 4096> s_probe_events{};
+	u32 s_probe_event_count = 0;
+	u32 s_probe_event_loss = 0;
+} // namespace
+
+SPU2::ProbeMixerSettings SPU2::GetProbeMixerSettings()
+{
+	return s_probe_settings;
+}
+
+void SPU2::SetProbeVoiceMask(u64 mask)
+{
+	s_probe_settings.voice_mask = mask;
+}
+
+void SPU2::SetProbeReverbReturns(u8 mask)
+{
+	s_probe_settings.reverb_returns = mask;
+}
+
+void SPU2::SetProbeTap(ProbeTap tap)
+{
+	s_probe_settings.tap = tap;
+	if (tap != ProbeTap::Off)
+	{
+		s_probe_read = 0;
+		s_probe_size = 0;
+		s_probe_first_tick = Cycles + 1;
+		s_probe_next_tick = s_probe_first_tick;
+		s_probe_dropped = 0;
+		s_probe_event_count = 0;
+		s_probe_event_loss = 0;
+	}
+}
+
+void SPU2::ResetProbe()
+{
+	s_probe_settings = {};
+	s_probe_size = 0;
+	s_probe_dropped = 0;
+	s_probe_event_count = 0;
+	s_probe_event_loss = 0;
+	s_probe_first_tick = Cycles + 1;
+}
+
+void SPU2::RecordProbeKeyEvent(u32 core, u32 voice, bool key_on)
+{
+	if (s_probe_settings.tap == ProbeTap::Off)
+		return;
+	if (s_probe_event_count == s_probe_events.size())
+	{
+		++s_probe_event_loss;
+		return;
+	}
+
+	const V_Voice& state = Cores[core].Voices[voice];
+	s_probe_events[s_probe_event_count++] = {
+		Cycles, state.StartA, state.Volume.Left.Value, state.Volume.Right.Value,
+		state.Pitch, state.ADSR.regADSR1, state.ADSR.regADSR2,
+		static_cast<u8>(core * V_Core::NumVoices + voice), static_cast<u8>(key_on)};
+}
+
+std::span<const SPU2::ProbeVoiceEvent> SPU2::GetProbeVoiceEvents()
+{
+	return std::span(s_probe_events).first(s_probe_event_count);
+}
+
+u32 SPU2::GetProbeLostVoiceEvents()
+{
+	return s_probe_event_loss;
+}
+
+void SPU2::PushProbePCM(s16 left, s16 right)
+{
+	// Stop at the first discontinuity. Allow the client to drain the intact prefix.
+	if (s_probe_size == PROBE_PCM_CAPACITY || Cycles != s_probe_next_tick)
+	{
+		++s_probe_dropped;
+		s_probe_settings.tap = ProbeTap::Off;
+		return;
+	}
+
+	const u32 index = (s_probe_read + s_probe_size) & (PROBE_PCM_CAPACITY - 1);
+	s_probe_pcm[index] = {left, right};
+	++s_probe_size;
+	++s_probe_next_tick;
+}
+
+SPU2::ProbePCMRead SPU2::ReadProbePCM(s16* dst, u32 frames)
+{
+	frames = std::min(frames, s_probe_size);
+	const ProbePCMRead result{s_probe_first_tick, frames, s_probe_dropped};
+	for (u32 i = 0; i < frames; ++i)
+	{
+		*dst++ = s_probe_pcm[s_probe_read][0];
+		*dst++ = s_probe_pcm[s_probe_read][1];
+		s_probe_read = (s_probe_read + 1) & (PROBE_PCM_CAPACITY - 1);
+	}
+	s_probe_size -= frames;
+	s_probe_first_tick += frames;
+	return result;
+}
 #endif
 
 MULTI_ISA_UNSHARED_START
@@ -420,13 +533,17 @@ static __forceinline StereoOut32 MixVoice(uint coreidx, uint voiceidx)
 	return voiceOut;
 }
 
-static __forceinline void MixCoreVoices(VoiceMixSet& dest, const uint coreidx)
+static __forceinline void MixCoreVoices(VoiceMixSet& dest, const uint coreidx, u64 voice_mask)
 {
 	V_Core& thiscore(Cores[coreidx]);
 
 	for (uint voiceidx = 0; voiceidx < V_Core::NumVoices; ++voiceidx)
 	{
 		StereoOut32 VVal(MixVoice(coreidx, voiceidx));
+
+		// Keep modulation, decode, envelopes, and voice RAM writes running.
+		if (!(voice_mask & (1ULL << (coreidx * V_Core::NumVoices + voiceidx))))
+			continue;
 
 		// Note: Results from MixVoice are ranged at 16 bits.
 
@@ -437,7 +554,8 @@ static __forceinline void MixCoreVoices(VoiceMixSet& dest, const uint coreidx)
 	}
 }
 
-static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& inVoices, const StereoOut32& Input, const StereoOut32& Ext)
+static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& inVoices, const StereoOut32& Input,
+	const StereoOut32& Ext, bool return_enabled, StereoOut32& wet_return)
 {
 	V_Core& thiscore(Cores[coreidx]);
 
@@ -516,7 +634,8 @@ static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& 
 
 	// Mix Dry + Wet
 	// (master volume is applied later to the result of both outputs added together).
-	return TD + ApplyVolume(RV, thiscore.FxVol);
+	wet_return = ApplyVolume(RV, thiscore.FxVol);
+	return return_enabled ? TD + wet_return : TD;
 }
 
 void spu2Mix()
@@ -541,10 +660,12 @@ void spu2Mix()
 	// Todo: Replace me with memzero initializer!
 	VoiceMixSet VoiceData[2] = {{StereoOut32(), StereoOut32()}, {StereoOut32(), StereoOut32()}}; // mixed voice data for each core.
 
-	MixCoreVoices(VoiceData[0], 0);
-	MixCoreVoices(VoiceData[1], 1);
+	const SPU2::ProbeMixerSettings probe = SPU2::GetProbeMixerSettings();
+	MixCoreVoices(VoiceData[0], 0, probe.voice_mask);
+	MixCoreVoices(VoiceData[1], 1, probe.voice_mask);
 
-	StereoOut32 Ext(MixCore(0, VoiceData[0], InputData[0], StereoOut32::Empty));
+	StereoOut32 wet0, wet1;
+	StereoOut32 Ext(MixCore(0, VoiceData[0], InputData[0], StereoOut32::Empty, probe.reverb_returns & 1, wet0));
 
 	if ((PlayMode & 4) || (Cores[0].Mute != 0))
 		Ext = StereoOut32::Empty;
@@ -562,7 +683,7 @@ void spu2Mix()
 #endif
 
 	Ext = ApplyVolume(Ext, Cores[1].ExtVol);
-	StereoOut32 Out(MixCore(1, VoiceData[1], InputData[1], Ext));
+	StereoOut32 Out(MixCore(1, VoiceData[1], InputData[1], Ext, probe.reverb_returns & 2, wet1));
 
 	if (PlayMode & 8)
 	{
@@ -581,6 +702,13 @@ void spu2Mix()
 	// Log final output to wavefile.
 	WaveDump::WriteCore(1, CoreSrc_External, Out);
 #endif
+
+	if (probe.tap != SPU2::ProbeTap::Off) [[unlikely]]
+	{
+		const StereoOut32& sample = probe.tap == SPU2::ProbeTap::Final ? Out :
+		                                                                 (probe.tap == SPU2::ProbeTap::Core0Wet ? wet0 : wet1);
+		SPU2::PushProbePCM(static_cast<s16>(clamp_mix(sample.Left)), static_cast<s16>(clamp_mix(sample.Right)));
+	}
 
 	spu2Output(Out);
 

@@ -1588,6 +1588,7 @@ void StartVoices(int core, u32 value)
 			continue;
 
 		Cores[core].Voices[vc].Start();
+		SPU2::RecordProbeKeyEvent(core, vc, true);
 
 		if (IsDevBuild)
 		{
@@ -1616,6 +1617,7 @@ void StopVoices(int core, u32 value)
 			continue;
 
 		Cores[core].Voices[vc].ADSR.Release();
+		SPU2::RecordProbeKeyEvent(core, vc, false);
 		if (SPU2::MsgKeyOnOff())
 			SPU2::ConLog("* SPU2: KeyOff: Core %d; Voice %d.\n", core, vc);
 	}
