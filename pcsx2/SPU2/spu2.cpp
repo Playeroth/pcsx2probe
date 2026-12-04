@@ -227,6 +227,7 @@ bool SPU2::IsAudioCaptureActive()
 
 void SPU2::InternalReset(bool psxmode)
 {
+	ResetProbe();
 	spu2Mix = MULTI_ISA_SELECT(spu2Mix);
 	ReverbDownsample = MULTI_ISA_SELECT(ReverbDownsample);
 	ReverbUpsample = MULTI_ISA_SELECT(ReverbUpsample);
@@ -312,6 +313,7 @@ bool SPU2::Open()
 
 void SPU2::Close()
 {
+	ResetProbe();
 	FileLog("[%10d] SPU2 Close\n", Cycles);
 
 	s_output_stream.reset();
@@ -484,6 +486,7 @@ s32 SPU2freeze(FreezeAction mode, freezeData* data)
 	switch (mode)
 	{
 		case FreezeAction::Load:
+			SPU2::ResetProbe();
 			return SPU2Savestate::ThawIt(spud);
 		case FreezeAction::Save:
 			return SPU2Savestate::FreezeIt(spud);

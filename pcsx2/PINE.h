@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include "common/Pcsx2Types.h"
+
 // PINE uses a concept of "slot" to be able to communicate with multiple
 // emulators at the same time, each slot should be unique to each emulator to
 // allow PnP and configurable by the end user so that several runs don't
@@ -14,6 +16,18 @@
 
 namespace PINEServer
 {
+	enum class ProbeOpcode : u8
+	{
+		ReadIOP32 = 0x80,
+		WriteIOP32 = 0x81,
+		SPU2Snapshot = 0x82,
+		SetVoiceMask = 0x83,
+		SetPCMTap = 0x84,
+		ReadPCM = 0x85,
+		SetReverbReturns = 0x86,
+		ReadSPU2RAM = 0x87,
+		ReadVoiceEvents = 0x88,
+	};
 	bool IsInitialized();
 	int GetSlot();
 

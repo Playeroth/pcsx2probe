@@ -7,6 +7,7 @@
 #include "IopCounters.h"
 
 #include <memory>
+#include <span>
 
 struct Pcsx2Config;
 
@@ -63,6 +64,54 @@ u32 GetConsoleSampleRate();
 /// Tells SPU2 to forward audio packets to GSCapture.
 void SetAudioCaptureActive(bool active);
 bool IsAudioCaptureActive();
+// Probe controls and buffers are owned by the emulation thread.
+inline constexpr u64 PROBE_ALL_VOICES = (1ULL << 48) - 1;
+enum class ProbeTap : u8
+{
+	Off,
+	Final,
+	Core0Wet,
+	Core1Wet,
+};
+
+struct ProbeMixerSettings
+{
+	u64 voice_mask = PROBE_ALL_VOICES;
+	u8 reverb_returns = 3;
+	ProbeTap tap = ProbeTap::Off;
+};
+
+struct ProbePCMRead
+{
+	u32 first_tick;
+	u32 frames;
+	u32 dropped;
+};
+
+struct ProbeVoiceEvent
+{
+	u32 tick;
+	u32 ssa;
+	s32 gain_left;
+	s32 gain_right;
+	u16 pitch;
+	u16 adsr1;
+	u16 adsr2;
+	u8 id;
+	u8 key_on;
+};
+
+ProbeMixerSettings GetProbeMixerSettings();
+void SetProbeVoiceMask(u64 mask);
+void SetProbeReverbReturns(u8 mask);
+void SetProbeTap(ProbeTap tap);
+ProbePCMRead ReadProbePCM(s16* dst, u32 frames);
+void PushProbePCM(s16 left, s16 right);
+void ResetProbe();
+void RecordProbeKeyEvent(u32 core, u32 voice, bool key_on);
+std::span<const ProbeVoiceEvent> GetProbeVoiceEvents();
+u32 GetProbeLostVoiceEvents();
+
 } // namespace SPU2
 
 void SPU2write(u32 mem, u16 value);
