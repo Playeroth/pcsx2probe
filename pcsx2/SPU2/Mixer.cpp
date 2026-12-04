@@ -33,6 +33,9 @@ namespace
 	constexpr u32 PROBE_PCM_CAPACITY = 1 << 18;
 	SPU2::ProbeMixerSettings s_probe_settings;
 	std::array<std::array<s16, 2>, PROBE_PCM_CAPACITY> s_probe_pcm{};
+	std::array<SPU2::ProbeMixFrame, PROBE_PCM_CAPACITY> s_probe_mix{};
+	u32 s_probe_epoch = 0;
+	bool s_probe_mix_trace = false;
 	u32 s_probe_read = 0;
 	u32 s_probe_size = 0;
 	u32 s_probe_first_tick = 0;
@@ -63,6 +66,8 @@ void SPU2::SetProbeTap(ProbeTap tap)
 	s_probe_settings.tap = tap;
 	if (tap != ProbeTap::Off)
 	{
+		++s_probe_epoch;
+		s_probe_mix_trace = (tap == ProbeTap::MixTrace);
 		s_probe_read = 0;
 		s_probe_size = 0;
 		s_probe_first_tick = Cycles + 1;
@@ -75,6 +80,8 @@ void SPU2::SetProbeTap(ProbeTap tap)
 
 void SPU2::ResetProbe()
 {
+	++s_probe_epoch;
+	s_probe_mix_trace = false;
 	s_probe_settings = {};
 	s_probe_size = 0;
 	s_probe_dropped = 0;
@@ -110,25 +117,66 @@ u32 SPU2::GetProbeLostVoiceEvents()
 	return s_probe_event_loss;
 }
 
-void SPU2::PushProbePCM(s16 left, s16 right)
+static bool ReserveProbeFrame(u32& index)
 {
 	// Stop at the first discontinuity. Allow the client to drain the intact prefix.
 	if (s_probe_size == PROBE_PCM_CAPACITY || Cycles != s_probe_next_tick)
 	{
 		++s_probe_dropped;
-		s_probe_settings.tap = ProbeTap::Off;
-		return;
+		s_probe_settings.tap = SPU2::ProbeTap::Off;
+		return false;
 	}
 
-	const u32 index = (s_probe_read + s_probe_size) & (PROBE_PCM_CAPACITY - 1);
-	s_probe_pcm[index] = {left, right};
+	index = (s_probe_read + s_probe_size) & (PROBE_PCM_CAPACITY - 1);
 	++s_probe_size;
 	++s_probe_next_tick;
+	return true;
+}
+
+void SPU2::PushProbePCM(s16 left, s16 right)
+{
+	u32 index;
+	if (ReserveProbeFrame(index))
+		s_probe_pcm[index] = {left, right};
+}
+
+u32 SPU2::StartProbeMixTrace()
+{
+	SetProbeTap(ProbeTap::MixTrace);
+	return s_probe_epoch;
+}
+
+void SPU2::PushProbeMixTrace(const ProbeMixFrame& frame)
+{
+	u32 index;
+	if (ReserveProbeFrame(index))
+		s_probe_mix[index] = frame;
+}
+
+bool SPU2::ReadProbeMixTrace(u32 epoch, std::span<ProbeMixFrame> dst, ProbePCMRead& result)
+{
+	if (epoch != s_probe_epoch || !s_probe_mix_trace)
+		return false;
+
+	// A zero-length read stops this epoch without discarding its buffered frames.
+	if (dst.empty())
+		SetProbeTap(ProbeTap::Off);
+
+	const u32 frames = std::min(static_cast<u32>(dst.size()), s_probe_size);
+	result = {s_probe_first_tick, frames, s_probe_dropped};
+	for (ProbeMixFrame& frame : dst.first(frames))
+	{
+		frame = s_probe_mix[s_probe_read];
+		s_probe_read = (s_probe_read + 1) & (PROBE_PCM_CAPACITY - 1);
+	}
+	s_probe_size -= frames;
+	s_probe_first_tick += frames;
+	return true;
 }
 
 SPU2::ProbePCMRead SPU2::ReadProbePCM(s16* dst, u32 frames)
 {
-	frames = std::min(frames, s_probe_size);
+	frames = s_probe_mix_trace ? 0 : std::min(frames, s_probe_size);
 	const ProbePCMRead result{s_probe_first_tick, frames, s_probe_dropped};
 	for (u32 i = 0; i < frames; ++i)
 	{
@@ -555,7 +603,7 @@ static __forceinline void MixCoreVoices(VoiceMixSet& dest, const uint coreidx, u
 }
 
 static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& inVoices, const StereoOut32& Input,
-	const StereoOut32& Ext, bool return_enabled, StereoOut32& wet_return)
+	const StereoOut32& Ext, bool return_enabled, StereoOut32& wet_return, StereoOut32& dry)
 {
 	V_Core& thiscore(Cores[coreidx]);
 
@@ -634,6 +682,7 @@ static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& 
 
 	// Mix Dry + Wet
 	// (master volume is applied later to the result of both outputs added together).
+	dry = TD;
 	wet_return = ApplyVolume(RV, thiscore.FxVol);
 	return return_enabled ? TD + wet_return : TD;
 }
@@ -664,8 +713,8 @@ void spu2Mix()
 	MixCoreVoices(VoiceData[0], 0, probe.voice_mask);
 	MixCoreVoices(VoiceData[1], 1, probe.voice_mask);
 
-	StereoOut32 wet0, wet1;
-	StereoOut32 Ext(MixCore(0, VoiceData[0], InputData[0], StereoOut32::Empty, probe.reverb_returns & 1, wet0));
+	StereoOut32 dry0, dry1, wet0, wet1;
+	StereoOut32 Ext(MixCore(0, VoiceData[0], InputData[0], StereoOut32::Empty, probe.reverb_returns & 1, wet0, dry0));
 
 	if ((PlayMode & 4) || (Cores[0].Mute != 0))
 		Ext = StereoOut32::Empty;
@@ -682,8 +731,9 @@ void spu2Mix()
 	WaveDump::WriteCore(0, CoreSrc_External, Ext);
 #endif
 
+	const StereoOut32 core0_feed = Ext;
 	Ext = ApplyVolume(Ext, Cores[1].ExtVol);
-	StereoOut32 Out(MixCore(1, VoiceData[1], InputData[1], Ext, probe.reverb_returns & 2, wet1));
+	StereoOut32 Out(MixCore(1, VoiceData[1], InputData[1], Ext, probe.reverb_returns & 2, wet1, dry1));
 
 	if (PlayMode & 8)
 	{
@@ -703,7 +753,16 @@ void spu2Mix()
 	WaveDump::WriteCore(1, CoreSrc_External, Out);
 #endif
 
-	if (probe.tap != SPU2::ProbeTap::Off) [[unlikely]]
+	if (probe.tap == SPU2::ProbeTap::MixTrace) [[unlikely]]
+	{
+		SPU2::PushProbeMixTrace({
+			clamp_mix(Out.Left), clamp_mix(Out.Right),
+			core0_feed.Left, core0_feed.Right,
+			dry0.Left, dry0.Right, wet0.Left, wet0.Right,
+			dry1.Left, dry1.Right, wet1.Left, wet1.Right,
+		});
+	}
+	else if (probe.tap != SPU2::ProbeTap::Off) [[unlikely]]
 	{
 		const StereoOut32& sample = probe.tap == SPU2::ProbeTap::Final ? Out :
 		                                                                 (probe.tap == SPU2::ProbeTap::Core0Wet ? wet0 : wet1);

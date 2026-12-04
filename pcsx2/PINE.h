@@ -27,6 +27,8 @@ namespace PINEServer
 		SetReverbReturns = 0x86,
 		ReadSPU2RAM = 0x87,
 		ReadVoiceEvents = 0x88,
+		StartMixTrace = 0x89,
+		ReadMixTrace = 0x8a,
 	};
 	bool IsInitialized();
 	int GetSlot();

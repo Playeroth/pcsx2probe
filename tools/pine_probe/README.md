@@ -37,3 +37,47 @@ Each extension request is a single command in the normal PINE frame. Request and
 Snapshot layout version 1 contains the header followed by two core records. Each core record is followed by its 24 voice records. Routing bits 0–3 are dry L/R and wet L/R. Source flags bits 0–1 are noise and pitch modulation. ADSR phases 0 through 4 are stopped, attack, decay, sustain and release. The SPU2 tick is an unsigned counter that wraps at 32 bits. The capture buffer has room for 262,144 frames and preserves its intact prefix if capture stops with a fault.
 
 Keep the fork generic. Store any game-specific offsets, sample mappings, media and behavioral findings in the research workspace.
+
+## Record a synchronized SPU2 trace
+
+Run `record.py profile.json new-output-directory` against a running game with PINE enabled. Load a quiet, repeatable baseline first. The recorder validates the disc serial and the running ELF CRC, waits for the configured pre-roll, then prompts for the controller action. An automated driver can import `capture()` and pass a nonblocking action callback instead. The same process can run another case against the same VM after restoring a baseline and re-arming.
+
+```json
+{
+  "schema": 1,
+  "source": "spu2.mix",
+  "serial": "YOUR-DISC-SERIAL",
+  "elf_crc": "00000000",
+  "action": "Confirm the highlighted menu item once.",
+  "pre_seconds": 0.5,
+  "post_seconds": 3,
+  "trigger_timeout_seconds": 15,
+  "key_on": {"id": 17}
+}
+```
+
+Replace the identity and voice values with those of the test case. Optional `disc_crc` verifies the separate disc CRC. Optional `baseline` records the operator's savestate or scene description. A `key_on` selector can match global voice `id`, source RAM word address `ssa`, both, or any key-on when empty. To take a fixed-length trace from arm without waiting for a key-on, omit the selector and use `pre_seconds + post_seconds` as the total duration.
+
+The output directory contains one `frames.bin` and a `manifest.json`. The manifest records the checksum, SPU2 tick origin and sample rate, probe epoch, initial snapshot, cue events, and zero-based frame indices. `ready_frame` is the client's pre-roll boundary, and `trigger.frame` is the exact matched key-on. Input latch timing requires its own emulator event. Keep the requested end frame when slicing a recording that includes a short polling suffix.
+
+A parallel trace is observational and requires all voices and both reverb returns. Each frame contains six signed little-endian 32-bit stereo pairs, ordered as follows.
+
+| Pair | Stage |
+| --- | --- |
+| 0 | Final pre-DC output, saturated to signed 16-bit at the normal output boundary and stored in a 32-bit field |
+| 1 | Core 0 feed committed to SPU2 RAM after its master volume or output mute, before core 1 external gain |
+| 2 | Core 0 gated dry sum before master gain and saturation |
+| 3 | Core 0 effect return after FX gain and before master gain |
+| 4 | Core 1 gated dry sum, including any routed core 0 contribution, before master gain and saturation |
+| 5 | Core 1 effect return after FX gain and before master gain |
+
+Use a controlled replay if you need the final mix with both reverb returns disabled. The observed core 1 dry bus can include core 0's return and retains the live core 0 routing.
+
+| Opcode | Request arguments | Result |
+| --- | --- | --- |
+| `0x89` | `u32 expected_active_elf_crc` | `u32 schema` (1), `u32 epoch, u32 sample_rate`. Starts the trace and clears previous capture buffers. Rejected when the ELF CRC differs, a tap is running, or probe routing differs from default |
+| `0x8a` | `u32 epoch, u32 max_frames`, 0–2048 | `u32 epoch, u32 first_tick, u32 frame_count, u32 fault_count`, followed by six stereo pairs per frame. Zero stops this epoch while preserving the buffered prefix |
+
+A reset or savestate load invalidates the epoch, and a stale epoch is rejected. Overflow or a tick discontinuity stops the trace and exposes a nonzero fault count. The recorder rejects a gap, reset, missing trigger or lost voice event and removes the incomplete output. The older single-tap commands remain available.
+
+The recording loop works with a native-source adapter that supplies a clock, fixed-width blocks, events and a trigger matcher. SPU2 is the first adapter. A GS or EE adapter would need its own emulator observation API and event reader.
