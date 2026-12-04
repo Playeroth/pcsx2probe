@@ -35,6 +35,10 @@ ALL_VOICES = (1 << 48) - 1
 TAPS = {"final": 1, "core0-wet": 2, "core1-wet": 3}
 
 
+class PineRejected(RuntimeError):
+    """The server replied with a failure status."""
+
+
 class Probe:
     def __init__(self, sock):
         self.sock = sock
@@ -55,11 +59,24 @@ class Probe:
             raise ValueError(f"Invalid PINE reply length {total}")
         data = self.recv_exact(total - 5)
         if status:
-            raise RuntimeError(f"PINE rejected opcode 0x{op:02x}")
+            raise PineRejected(f"PINE rejected opcode 0x{op:02x}")
         return data
 
-    def snapshot(self):
-        data = self.call(0x82)
+    def _capture_call(self, op, args=b""):
+        # PINE cancels a queued command before rejecting it on a CPU-thread timeout.
+        # Retry only the validated capture requests, while there is room in the PCM buffer.
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                return self.call(op, args)
+            except PineRejected:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+    def snapshot(self, *, during_capture=False):
+        call = self._capture_call if during_capture else self.call
+        data = call(0x82)
         expected = LAYOUT.size + 2 * (CORE.size + 24 * VOICE.size)
         if len(data) != expected:
             raise ValueError(f"Unexpected SPU2 snapshot size {len(data)}")
@@ -84,7 +101,7 @@ class Probe:
         return snapshot
 
     def read_pcm(self):
-        data = self.call(0x85, struct.pack("<I", 4096))
+        data = self._capture_call(0x85, struct.pack("<I", 4096))
         first_tick, count, dropped = struct.unpack_from("<3I", data)
         if dropped:
             raise RuntimeError("SPU2 tap stopped after an overflow or timeline discontinuity")
@@ -93,7 +110,7 @@ class Probe:
         return first_tick, count, data[12:]
 
     def read_voice_events(self):
-        data = self.call(0x88)
+        data = self._capture_call(0x88)
         count, lost = struct.unpack_from("<2I", data)
         if count > 4096 or len(data) != 8 + count * EVENT.size:
             raise ValueError("Invalid voice event response")
@@ -104,7 +121,7 @@ class Probe:
         return events, lost
 
     def capture(self, seconds, path, tap, mask, returns):
-        before = self.snapshot()
+        before = self.snapshot(during_capture=True)
         frames = round(before["rate"] * seconds)
         if frames < 1:
             raise ValueError("Duration must include at least one SPU2 frame")
@@ -114,9 +131,9 @@ class Probe:
         written = 0
         start_tick = None
         try:
-            self.call(0x83, struct.pack("<Q", mask))
-            self.call(0x86, bytes([returns]))
-            self.call(0x84, bytes([TAPS[tap]]))
+            self._capture_call(0x83, struct.pack("<Q", mask))
+            self._capture_call(0x86, bytes([returns]))
+            self._capture_call(0x84, bytes([TAPS[tap]]))
             with path.open("xb") as file:
                 try:
                     with wave.open(file, "wb") as output:
@@ -137,19 +154,19 @@ class Probe:
                             take = min(count, frames - written)
                             output.writeframesraw(pcm[:take * 4])
                             written += take
-                    after = self.snapshot()
+                    after = self.snapshot(during_capture=True)
                     if after["rate"] != before["rate"] or after["tap"] != TAPS[tap]:
                         raise RuntimeError("SPU2 tap or sample rate changed during capture")
-                    self.call(0x84, b"\0")
+                    self._capture_call(0x84, b"\0")
                     events, lost = self.read_voice_events()
                 except BaseException:
                     file.close()
                     path.unlink()
                     raise
         finally:
-            self.call(0x84, b"\0")
-            self.call(0x83, struct.pack("<Q", before["voice_mask"]))
-            self.call(0x86, bytes([before["reverb_returns"]]))
+            self._capture_call(0x84, b"\0")
+            self._capture_call(0x83, struct.pack("<Q", before["voice_mask"]))
+            self._capture_call(0x86, bytes([before["reverb_returns"]]))
 
         return dict(
             file=str(path), rate=before["rate"], frames=written,
