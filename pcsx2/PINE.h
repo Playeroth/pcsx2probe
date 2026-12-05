@@ -29,6 +29,7 @@ namespace PINEServer
 		ReadVoiceEvents = 0x88,
 		StartMixTrace = 0x89,
 		ReadMixTrace = 0x8a,
+		SetInputMask = 0x8b,
 	};
 	bool IsInitialized();
 	int GetSlot();

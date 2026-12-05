@@ -570,6 +570,11 @@ namespace PINEServer
 					return false;
 				SPU2::SetProbeReverbReturns(args.front());
 				return true;
+			case ProbeOpcode::SetInputMask:
+				if (tracing || args.size() != 1 || args.front() > 3)
+					return false;
+				SPU2::SetProbeInputMask(args.front());
+				return true;
 			case ProbeOpcode::ReadVoiceEvents:
 			{
 				if (!args.empty())
@@ -746,7 +751,7 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::ReadMixTrace))
+				command.front() <= static_cast<u8>(ProbeOpcode::SetInputMask))
 			{
 				used_probe = used_probe || VMManager::HasValidVM();
 				res = ParseProbeCommand(command);

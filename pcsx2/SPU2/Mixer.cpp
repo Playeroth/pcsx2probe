@@ -61,6 +61,11 @@ void SPU2::SetProbeReverbReturns(u8 mask)
 	s_probe_settings.reverb_returns = mask;
 }
 
+void SPU2::SetProbeInputMask(u8 mask)
+{
+	s_probe_settings.input_mask = mask;
+}
+
 void SPU2::SetProbeTap(ProbeTap tap)
 {
 	s_probe_settings.tap = tap;
@@ -710,6 +715,13 @@ void spu2Mix()
 	VoiceMixSet VoiceData[2] = {{StereoOut32(), StereoOut32()}, {StereoOut32(), StereoOut32()}}; // mixed voice data for each core.
 
 	const SPU2::ProbeMixerSettings probe = SPU2::GetProbeMixerSettings();
+
+	// Core input streams bypass the voice mixer entirely, so they need their own gate.
+	if (!(probe.input_mask & 1))
+		InputData[0] = StereoOut32();
+	if (!(probe.input_mask & 2))
+		InputData[1] = StereoOut32();
+
 	MixCoreVoices(VoiceData[0], 0, probe.voice_mask);
 	MixCoreVoices(VoiceData[1], 1, probe.voice_mask);
 
@@ -740,7 +752,7 @@ void spu2Mix()
 		// Experimental CDDA support
 		// The CDDA overrides all other mixer output.  It's a direct feed!
 
-		Out = Cores[1].ReadInput_HiFi();
+		Out = (probe.input_mask & 2) ? Cores[1].ReadInput_HiFi() : StereoOut32();
 		//WaveLog::WriteCore( 1, "CDDA-32", OutL, OutR );
 	}
 	else
