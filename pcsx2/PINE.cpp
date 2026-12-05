@@ -571,6 +571,11 @@ namespace PINEServer
 				SPU2::SetProbeReverbReturns(args.front());
 				return true;
 			case ProbeOpcode::SetInputMask:
+				if (args.empty())
+				{
+					AppendProbeValue(reply, SPU2::GetProbeMixerSettings().input_mask);
+					return true;
+				}
 				if (tracing || args.size() != 1 || args.front() > 3)
 					return false;
 				SPU2::SetProbeInputMask(args.front());
@@ -599,7 +604,10 @@ namespace PINEServer
 			case ProbeOpcode::StartMixTrace:
 			{
 				const SPU2::ProbeMixerSettings settings = SPU2::GetProbeMixerSettings();
-				if (args.size() != 4 || settings.tap != SPU2::ProbeTap::Off ||
+				if (args.size() != 4 && args.size() != 5)
+					return false;
+				const u8 expected_input_mask = args.size() == 5 ? args[4] : 3;
+				if (settings.tap != SPU2::ProbeTap::Off || settings.input_mask != expected_input_mask ||
 					settings.voice_mask != SPU2::PROBE_ALL_VOICES || settings.reverb_returns != 3 ||
 					ReadProbeValue<u32>(args) != VMManager::GetCurrentCRC())
 					return false;

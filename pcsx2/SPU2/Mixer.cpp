@@ -706,11 +706,6 @@ void spu2Mix()
 			// CDDA is on Core 1:
 			(PlayMode & 8) ? StereoOut32::Empty : ApplyVolume(Cores[1].ReadInput(), Cores[1].InpVol)};
 
-#ifdef PCSX2_DEVBUILD
-	WaveDump::WriteCore(0, CoreSrc_Input, InputData[0]);
-	WaveDump::WriteCore(1, CoreSrc_Input, InputData[1]);
-#endif
-
 	// Todo: Replace me with memzero initializer!
 	VoiceMixSet VoiceData[2] = {{StereoOut32(), StereoOut32()}, {StereoOut32(), StereoOut32()}}; // mixed voice data for each core.
 
@@ -721,6 +716,11 @@ void spu2Mix()
 		InputData[0] = StereoOut32();
 	if (!(probe.input_mask & 2))
 		InputData[1] = StereoOut32();
+
+#ifdef PCSX2_DEVBUILD
+	WaveDump::WriteCore(0, CoreSrc_Input, InputData[0]);
+	WaveDump::WriteCore(1, CoreSrc_Input, InputData[1]);
+#endif
 
 	MixCoreVoices(VoiceData[0], 0, probe.voice_mask);
 	MixCoreVoices(VoiceData[1], 1, probe.voice_mask);
@@ -752,7 +752,10 @@ void spu2Mix()
 		// Experimental CDDA support
 		// The CDDA overrides all other mixer output.  It's a direct feed!
 
-		Out = (probe.input_mask & 2) ? Cores[1].ReadInput_HiFi() : StereoOut32();
+		// Consume the input even when muted so DMA and its IRQs still advance.
+		Out = Cores[1].ReadInput_HiFi();
+		if (!(probe.input_mask & 2))
+			Out = StereoOut32::Empty;
 		//WaveLog::WriteCore( 1, "CDDA-32", OutL, OutR );
 	}
 	else
