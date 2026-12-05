@@ -120,7 +120,7 @@ class Probe:
         ]
         return events, lost
 
-    def capture(self, seconds, path, tap, mask, returns):
+    def capture(self, seconds, path, tap, mask, returns, input_mask=3):
         before = self.snapshot(during_capture=True)
         frames = round(before["rate"] * seconds)
         if frames < 1:
@@ -133,6 +133,7 @@ class Probe:
         try:
             self._capture_call(0x83, struct.pack("<Q", mask))
             self._capture_call(0x86, bytes([returns]))
+            self._capture_call(0x8B, bytes([input_mask]))
             self._capture_call(0x84, bytes([TAPS[tap]]))
             with path.open("xb") as file:
                 try:
@@ -167,10 +168,12 @@ class Probe:
             self._capture_call(0x84, b"\0")
             self._capture_call(0x83, struct.pack("<Q", before["voice_mask"]))
             self._capture_call(0x86, bytes([before["reverb_returns"]]))
+            self._capture_call(0x8B, bytes([3]))
 
         return dict(
             file=str(path), rate=before["rate"], frames=written,
             first_spu2_tick=start_tick, tap=tap, voice_mask=mask, reverb_returns=returns,
+            input_mask=input_mask,
             before=before, after=after, lost_voice_events=lost,
             voice_events=[event for event in events if ((event["spu2_tick"] - start_tick) & 0xffffffff) < written],
         )
@@ -216,6 +219,8 @@ def main():
     capture.add_argument("--tap", choices=TAPS, default="final")
     capture.add_argument("--voices", type=number, default=ALL_VOICES)
     capture.add_argument("--reverb-returns", type=number, choices=range(4), default=3)
+    capture.add_argument("--input", type=number, choices=range(4), default=3,
+                         help="enable bits for each core's input stream (and CDDA on core 1)")
     args = parser.parse_args()
     if args.command == "capture" and not 0 <= args.voices <= ALL_VOICES:
         parser.error("--voices must be a 48-bit unsigned mask")

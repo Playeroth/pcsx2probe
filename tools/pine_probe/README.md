@@ -31,6 +31,7 @@ Each extension request is a single command in the normal PINE frame. Request and
 | `0x84` | `u8 tap` | Empty. 0 stops, 1 starts final, 2 starts core 0 wet, 3 starts core 1 wet. Start clears unread PCM |
 | `0x85` | `u32 max_frames`, 1–4096 | `u32 first_tick, u32 count, u32 fault_count`, then `count` pairs of interleaved signed 16-bit L/R samples |
 | `0x86` | `u8 mask`, bits 0–1 | Empty. One enable bit for the FX return summed into each core's mixer |
+| `0x8b` | `u8 mask`, bits 0–1 | Empty. One enable bit for each core's input stream; bit 1 also gates the CDDA override on core 1 |
 | `0x87` | `u32 word_address, u32 word_count`, 1–32768 words | Raw SPU2 RAM bytes |
 | `0x88` | Empty | `u32 count, u32 lost`, then `count` key events in `EVENT` layout. Starting a tap clears this log |
 

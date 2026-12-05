@@ -80,6 +80,7 @@ struct ProbeMixerSettings
 {
 	u64 voice_mask = PROBE_ALL_VOICES;
 	u8 reverb_returns = 3;
+	u8 input_mask = 3;
 	ProbeTap tap = ProbeTap::Off;
 };
 
@@ -109,6 +110,7 @@ struct ProbeVoiceEvent
 ProbeMixerSettings GetProbeMixerSettings();
 void SetProbeVoiceMask(u64 mask);
 void SetProbeReverbReturns(u8 mask);
+void SetProbeInputMask(u8 mask);
 void SetProbeTap(ProbeTap tap);
 ProbePCMRead ReadProbePCM(s16* dst, u32 frames);
 void PushProbePCM(s16 left, s16 right);
