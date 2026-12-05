@@ -4,7 +4,9 @@ import hashlib
 import io
 from itertools import count
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+from probe import PineRejected, Probe, main
 
 from record import Block, TICK_MASK, record, Spu2Mix
 
@@ -69,6 +71,36 @@ class RecordTests(unittest.TestCase):
             record(source, {
                 "pre_seconds": 0, "post_seconds": 0.04, "action": "Observe.",
             }, io.BytesIO(), lambda _: None)
+
+
+class InputGateTests(unittest.TestCase):
+    def test_restores_previous_mask_after_exception(self):
+        probe = Probe(None)
+        with patch.object(probe, "call", return_value=b"\x01"), patch.object(probe, "_capture_call") as command:
+            with self.assertRaisesRegex(RuntimeError, "abort"):
+                with probe.input_gate(0) as mask:
+                    self.assertEqual(mask, 0)
+                    raise RuntimeError("abort")
+        self.assertEqual(command.call_args_list, [
+            unittest.mock.call(0x8b, b"\0"), unittest.mock.call(0x8b, b"\x01"),
+        ])
+
+    def test_old_fork_allows_default_without_writing(self):
+        probe = Probe(None)
+        with patch.object(probe, "call", side_effect=PineRejected), patch.object(probe, "_capture_call") as command:
+            with probe.input_gate() as mask:
+                self.assertIsNone(mask)
+            with self.assertRaisesRegex(RuntimeError, "read and restore"):
+                with probe.input_gate(0):
+                    self.fail("Unsupported mask should never arm")
+        command.assert_not_called()
+
+    def test_cli_passes_zero_mask_through(self):
+        argv = ["probe.py", "capture", "1", "capture.wav", "--input", "0"]
+        with patch("sys.argv", argv), patch("probe.open_socket", return_value=MagicMock()), \
+                patch.object(Probe, "capture", return_value={}) as capture, patch("builtins.print"):
+            main()
+        self.assertEqual(capture.call_args.kwargs["input_mask"], 0)
 
 
 if __name__ == "__main__":

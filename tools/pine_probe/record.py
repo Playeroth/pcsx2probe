@@ -37,12 +37,14 @@ class Spu2Mix:
         self.elf_crc = elf_crc
         self.epoch = None
 
-    def arm(self):
+    def arm(self, input_mask):
         before = self.probe.snapshot()
         if before["tap"] or before["voice_mask"] != ALL_VOICES or before["reverb_returns"] != 3:
             raise RuntimeError("Capture requires an idle tap and default SPU2 routing")
-        schema, self.epoch, rate = struct.unpack(
-            "<3I", self.probe._capture_call(0x89, struct.pack("<I", self.elf_crc)))
+        args = struct.pack("<I", self.elf_crc)
+        if input_mask is not None and input_mask != 3:
+            args += bytes([input_mask])
+        schema, self.epoch, rate = struct.unpack("<3I", self.probe._capture_call(0x89, args))
         if schema != 1 or rate != before["rate"] or rate <= 0:
             self.stop()
             raise ValueError("Unexpected SPU2 mix schema or sample rate")
@@ -50,7 +52,7 @@ class Spu2Mix:
         return {
             "source_schema": schema, "epoch": self.epoch, "ticks_per_second": rate,
             "tick_bits": 32, "clock": "SPU2 mixer tick", "encoding": "s32le",
-            "active_elf_crc": f"{self.elf_crc:08X}",
+            "active_elf_crc": f"{self.elf_crc:08X}", "input_mask": input_mask,
             "stereo_pairs": MIX_STAGES, "before": before,
         }
 
@@ -94,7 +96,7 @@ def duration(profile, key, default, low, high):
 def read_profile(path):
     profile = json.loads(path.read_text(encoding="utf-8"))
     required = {"schema", "source", "serial", "elf_crc", "action", "post_seconds"}
-    optional = {"baseline", "pre_seconds", "trigger_timeout_seconds", "key_on", "disc_crc"}
+    optional = {"baseline", "pre_seconds", "trigger_timeout_seconds", "key_on", "disc_crc", "input_mask"}
     if not isinstance(profile, dict) or required - profile.keys() or profile.keys() - (required | optional):
         raise ValueError("Invalid capture profile fields")
     if type(profile["schema"]) is not int or profile["schema"] != 1 or profile["source"] != "spu2.mix":
@@ -112,6 +114,8 @@ def read_profile(path):
     duration(profile, "pre_seconds", 0.5, 0, 60)
     duration(profile, "post_seconds", None, 0.001, 120)
     duration(profile, "trigger_timeout_seconds", 15, 1, 120)
+    if "input_mask" in profile and (type(profile["input_mask"]) is not int or not 0 <= profile["input_mask"] <= 3):
+        raise ValueError("input_mask must be an integer from 0 to 3")
     if "key_on" in profile:
         selector = profile["key_on"]
         limits = {"id": 47, "ssa": 0xfffff}
@@ -205,12 +209,16 @@ def capture(probe, profile, directory, ready):
     source = Spu2Mix(probe, int(profile["elf_crc"], 16))
     started = time.monotonic()
     try:
-        metadata = source.arm()
-        try:
-            with raw.open("xb") as output:
-                result = record(source, profile, output, ready)
-        finally:
-            source.stop()
+        requested_input_mask = profile.get("input_mask")
+        with probe.input_gate(requested_input_mask) as input_mask:
+            if requested_input_mask is None and input_mask not in (None, 3):
+                raise RuntimeError("An observational trace requires both input gates open")
+            metadata = source.arm(input_mask)
+            try:
+                with raw.open("xb") as output:
+                    result = record(source, profile, output, ready)
+            finally:
+                source.stop()
         events = [
             dict(event, frame=(event["tick"] - result["first_tick"]) & source.tick_mask)
             for event in source.events()

@@ -31,7 +31,6 @@ Each extension request is a single command in the normal PINE frame. Request and
 | `0x84` | `u8 tap` | Empty. 0 stops, 1 starts final, 2 starts core 0 wet, 3 starts core 1 wet. Start clears unread PCM |
 | `0x85` | `u32 max_frames`, 1–4096 | `u32 first_tick, u32 count, u32 fault_count`, then `count` pairs of interleaved signed 16-bit L/R samples |
 | `0x86` | `u8 mask`, bits 0–1 | Empty. One enable bit for the FX return summed into each core's mixer |
-| `0x8b` | `u8 mask`, bits 0–1 | Empty. One enable bit for each core's input stream; bit 1 also gates the CDDA override on core 1 |
 | `0x87` | `u32 word_address, u32 word_count`, 1–32768 words | Raw SPU2 RAM bytes |
 | `0x88` | Empty | `u32 count, u32 lost`, then `count` key events in `EVENT` layout. Starting a tap clears this log |
 
@@ -76,8 +75,12 @@ Use a controlled replay if you need the final mix with both reverb returns disab
 
 | Opcode | Request arguments | Result |
 | --- | --- | --- |
-| `0x89` | `u32 expected_active_elf_crc` | `u32 schema` (1), `u32 epoch, u32 sample_rate`. Starts the trace and clears previous capture buffers. Rejected when the ELF CRC differs, a tap is running, or probe routing differs from default |
+| `0x89` | `u32 expected_active_elf_crc`, optional `u8 expected_input_mask` (default 3) | `u32 schema` (1), `u32 epoch, u32 sample_rate`. Starts the trace and clears previous capture buffers. Rejected when the ELF CRC differs, a tap is running, or voice, FX, or input routing differs from the requested configuration |
 | `0x8a` | `u32 epoch, u32 max_frames`, 0–2048 | `u32 epoch, u32 first_tick, u32 frame_count, u32 fault_count`, followed by six stereo pairs per frame. Zero stops this epoch while preserving the buffered prefix |
+
+`0x8b` with no arguments returns the current input mask as a single `u8`. With one `u8` argument in 0–3, it sets the mask and returns an empty payload. Bit 0 enables core 0 input and bit 1 enables core 1 input, including the CDDA override. The gate suppresses samples after their read, preserving input DMA and IRQ progression. The CDDA override outputs silence when gated and remains in override mode.
+
+Use `probe.py capture ... --input 0` or set `"input_mask": 0` in an SPU2 profile for a controlled stream-suppressed run. The clients record the applied mask and restore its prior value. Core dry and wet sums both use the gated input, so the capture measures a different mix of sources. Previous reverb history can still be present. Record a pre-roll and verify the baseline before triggering a cue. Ordinary captures can use earlier protocol versions. An explicit mask requires readback and restore support.
 
 A reset or savestate load invalidates the epoch, and a stale epoch is rejected. Overflow or a tick discontinuity stops the trace and exposes a nonzero fault count. The recorder rejects a gap, reset, missing trigger or lost voice event and removes the incomplete output. The older single-tap commands remain available.
 

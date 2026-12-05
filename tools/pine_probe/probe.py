@@ -3,6 +3,7 @@
 """Client for the PCSX2 probe PINE extension."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -120,8 +121,37 @@ class Probe:
         ]
         return events, lost
 
-    def capture(self, seconds, path, tap, mask, returns, input_mask=3):
+    @contextmanager
+    def input_gate(self, requested=None):
+        if requested is not None and (type(requested) is not int or not 0 <= requested <= 3):
+            raise ValueError("Input mask must be an integer from 0 to 3")
+        try:
+            mask = self.call(0x8b)
+        except PineRejected:
+            if requested is not None:
+                raise RuntimeError("Explicit input gating requires a probe build that can read and restore the mask") from None
+            yield None
+            return
+        if len(mask) != 1 or mask[0] > 3:
+            raise ValueError("Invalid SPU2 input mask response")
+
+        if requested is None or requested == mask[0]:
+            yield mask[0]
+            return
+        self._capture_call(0x8b, bytes([requested]))
+        try:
+            yield requested
+        finally:
+            self._capture_call(0x8b, mask)
+
+    def capture(self, seconds, path, tap, mask, returns, input_mask=None):
         before = self.snapshot(during_capture=True)
+        if before["tap"]:
+            raise RuntimeError("Capture requires an idle SPU2 tap")
+        with self.input_gate(input_mask) as active_input_mask:
+            return self._capture_pcm(seconds, path, tap, mask, returns, before, active_input_mask)
+
+    def _capture_pcm(self, seconds, path, tap, mask, returns, before, input_mask):
         frames = round(before["rate"] * seconds)
         if frames < 1:
             raise ValueError("Duration must include at least one SPU2 frame")
@@ -133,7 +163,6 @@ class Probe:
         try:
             self._capture_call(0x83, struct.pack("<Q", mask))
             self._capture_call(0x86, bytes([returns]))
-            self._capture_call(0x8B, bytes([input_mask]))
             self._capture_call(0x84, bytes([TAPS[tap]]))
             with path.open("xb") as file:
                 try:
@@ -168,7 +197,6 @@ class Probe:
             self._capture_call(0x84, b"\0")
             self._capture_call(0x83, struct.pack("<Q", before["voice_mask"]))
             self._capture_call(0x86, bytes([before["reverb_returns"]]))
-            self._capture_call(0x8B, bytes([3]))
 
         return dict(
             file=str(path), rate=before["rate"], frames=written,
@@ -219,7 +247,7 @@ def main():
     capture.add_argument("--tap", choices=TAPS, default="final")
     capture.add_argument("--voices", type=number, default=ALL_VOICES)
     capture.add_argument("--reverb-returns", type=number, choices=range(4), default=3)
-    capture.add_argument("--input", type=number, choices=range(4), default=3,
+    capture.add_argument("--input", type=number, choices=range(4),
                          help="enable bits for each core's input stream (and CDDA on core 1)")
     args = parser.parse_args()
     if args.command == "capture" and not 0 <= args.voices <= ALL_VOICES:
@@ -239,6 +267,7 @@ def main():
         else:
             print(json.dumps(probe.capture(
                 args.seconds, args.output, args.tap, args.voices, args.reverb_returns,
+                input_mask=args.input,
             ), indent=2))
 
 
