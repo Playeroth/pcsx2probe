@@ -1,3 +1,37 @@
+# PCSX2 Probe (`probe-ipc`)
+
+This fork extends PCSX2's PINE IPC server (`127.0.0.1:28011` by default) with deterministic runtime inspection and input-override opcodes while remaining fully compatible with standard PINE clients.
+
+## Enabling PINE IPC
+
+1. Open **Settings → Advanced** and enable **PINE** (default slot `28011`, loopback `127.0.0.1`).
+2. Connect any TCP client using the standard PINE framing (`<u32 total_len>` + concatenated opcodes).
+
+## Standard PINE Opcodes (`0x00`–`0x0F`)
+
+All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/64`, `MsgVersion`, `MsgSaveState`, `MsgLoadState`, `MsgTitle`, `MsgID`, `MsgUUID`, `MsgGameVersion`, `MsgStatus`), allowing external tools and loopback bridges to read/write EE RAM and query emulator status over TCP.
+
+## Extended `ProbeOpcode`s (`pcsx2/PINE.h`, `pcsx2/PINE.cpp`)
+
+| Opcode | Name | Description |
+| --- | --- | --- |
+| `0x80` | `ReadIOP32` | Read a 32-bit word from IOP memory. |
+| `0x81` | `WriteIOP32` | Write a 32-bit word to IOP memory. |
+| `0x82` | `SPU2Snapshot` | Capture current SPU2 core/voice register state. |
+| `0x83` | `SetVoiceMask` | Isolate or mute individual SPU2 voices. |
+| `0x84` | `SetPCMTap` | Enable/configure SPU2 PCM capture tap. |
+| `0x85` | `ReadPCM` | Drain captured SPU2 PCM frames. |
+| `0x86` | `SetReverbReturns` | Toggle SPU2 reverb return paths. |
+| `0x87` | `ReadSPU2RAM` | Read a slice of SPU2 sound RAM. |
+| `0x88` | `ReadVoiceEvents` | Drain recorded SPU2 voice key-on/key-off events. |
+| `0x89` | `StartMixTrace` | Begin deterministic SPU2 mix trace recording. |
+| `0x8A` | `ReadMixTrace` | Read recorded SPU2 mix trace samples. |
+| `0x8B` | `SetInputMask` | Mask/unmask SPU2 input channels. |
+| `0x8C` | `SetPadOverride` | Schedule deterministic virtual DualShock 2 pad overrides per SIO2 poll. |
+| `0x8D` | `ReadPadEvents` | Drain recorded SIO2 pad poll events. |
+
+---
+
 # PCSX2
 
 ![Windows Build Status](https://img.shields.io/github/actions/workflow/status/PCSX2/pcsx2/windows_build_matrix.yml?label=%F0%9F%96%A5%EF%B8%8F%20Windows%20Builds)
