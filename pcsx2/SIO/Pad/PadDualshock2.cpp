@@ -7,6 +7,7 @@
 #include "SIO/Sio0.h"
 
 #include "Common.h"
+#include "Counters.h"
 #include "Input/InputManager.h"
 #include "Host.h"
 
@@ -14,6 +15,191 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
+
+namespace
+{
+	constexpr size_t PROBE_PAD_MAX_SLOTS = 8;
+	constexpr size_t PROBE_PAD_MAX_EVENTS = 1024;
+
+	struct ProbePadSlotState
+	{
+		u64 completed_polls = 0;
+		u8 mode = 0; // 0 = off, 1 = immediate hold, 2 = scheduled [start_poll, end_poll)
+		u16 buttons_le = 0xffffu;
+		u8 rx = 0x7fu;
+		u8 ry = 0x7fu;
+		u8 lx = 0x7fu;
+		u8 ly = 0x7fu;
+		u64 start_poll = 0;
+		u64 end_poll = 0;
+		u32 run_id = 0;
+
+		// Latched state for the currently executing POLL (0x42) transaction (chosen at byte 3, reused through byte 20).
+		bool poll_in_progress = false;
+		bool latched_use_probe = false;
+		u64 latched_poll_index = 0;
+		u8 latched_state = 0; // 0 = neutral/host, 1 = override active, 2 = scheduled release edge
+		u16 latched_buttons_le = 0xffffu;
+		u32 latched_buttons_ds2 = 0xffffffffu;
+		u8 latched_rx = 0x7fu;
+		u8 latched_ry = 0x7fu;
+		u8 latched_lx = 0x7fu;
+		u8 latched_ly = 0x7fu;
+		u32 latched_run_id = 0;
+		u8 latched_pad_mode = 0;
+		u8 latched_l1_pressure = 0;
+		u8 latched_l1_pressure_sent = 0;
+
+		bool has_last_logged = false;
+		u16 last_logged_buttons_le = 0xffffu;
+		u8 last_logged_rx = 0x7fu;
+		u8 last_logged_ry = 0x7fu;
+		u8 last_logged_lx = 0x7fu;
+		u8 last_logged_ly = 0x7fu;
+		u8 last_logged_state = 0;
+
+		u32 dropped_events = 0;
+		std::deque<Pad::ProbePadEvent> events;
+	};
+
+	std::array<ProbePadSlotState, PROBE_PAD_MAX_SLOTS> s_probe_pad_slots;
+
+	static inline u32 ButtonsLeToDs2(u16 buttons_le)
+	{
+		return 0xffff0000u | (static_cast<u32>(buttons_le & 0xffu) << 8) | static_cast<u32>((buttons_le >> 8) & 0xffu);
+	}
+
+	static inline u16 Ds2ToButtonsLe(u32 buttons_ds2)
+	{
+		return static_cast<u16>(((buttons_ds2 >> 8) & 0xffu) | ((buttons_ds2 & 0xffu) << 8));
+	}
+
+	static void FinishProbePoll(ProbePadSlotState& slot)
+	{
+		if (!slot.poll_in_progress)
+			return;
+		slot.poll_in_progress = false;
+		slot.completed_polls++;
+
+		const bool changed = !slot.has_last_logged ||
+			slot.latched_buttons_le != slot.last_logged_buttons_le ||
+			slot.latched_rx != slot.last_logged_rx ||
+			slot.latched_ry != slot.last_logged_ry ||
+			slot.latched_lx != slot.last_logged_lx ||
+			slot.latched_ly != slot.last_logged_ly ||
+			slot.latched_state != slot.last_logged_state;
+
+		if (slot.latched_state != 0 || changed)
+		{
+			if (slot.events.size() >= PROBE_PAD_MAX_EVENTS)
+			{
+				slot.events.pop_front();
+				slot.dropped_events++;
+			}
+			slot.events.push_back(Pad::ProbePadEvent{
+				slot.latched_poll_index,
+				static_cast<u32>(g_FrameCount),
+				slot.latched_run_id,
+				slot.latched_buttons_le,
+				slot.latched_rx,
+				slot.latched_ry,
+				slot.latched_lx,
+				slot.latched_ly,
+				slot.latched_state,
+				slot.latched_pad_mode,
+				slot.latched_l1_pressure,
+				slot.latched_l1_pressure_sent,
+			});
+			slot.has_last_logged = true;
+			slot.last_logged_buttons_le = slot.latched_buttons_le;
+			slot.last_logged_rx = slot.latched_rx;
+			slot.last_logged_ry = slot.latched_ry;
+			slot.last_logged_lx = slot.latched_lx;
+			slot.last_logged_ly = slot.latched_ly;
+			slot.last_logged_state = slot.latched_state;
+		}
+
+		if (slot.latched_state == 2)
+		{
+			slot.mode = 0;
+		}
+	}
+} // namespace
+
+bool Pad::SetProbePadOverride(u8 unifiedSlot, u8 mode, u16 buttons_active_low, u8 rx, u8 ry, u8 lx, u8 ly,
+	u32 start_offset, u32 duration_polls, u32 run_id, ProbePadScheduleResult& out_result)
+{
+	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS || mode > 2)
+		return false;
+	if (mode == 2 && duration_polls == 0)
+		return false;
+
+	auto& slot = s_probe_pad_slots[unifiedSlot];
+	const u64 anchor = slot.completed_polls;
+	slot.mode = mode;
+	slot.buttons_le = buttons_active_low;
+	slot.rx = rx;
+	slot.ry = ry;
+	slot.lx = lx;
+	slot.ly = ly;
+	slot.run_id = run_id;
+	if (mode == 2)
+	{
+		slot.start_poll = anchor + static_cast<u64>(start_offset);
+		slot.end_poll = slot.start_poll + static_cast<u64>(duration_polls);
+	}
+	else
+	{
+		slot.start_poll = anchor;
+		slot.end_poll = 0;
+	}
+
+	out_result.anchor_poll = anchor;
+	out_result.start_poll = slot.start_poll;
+	out_result.end_poll = slot.end_poll;
+	out_result.vsync_count = static_cast<u32>(g_FrameCount);
+	return true;
+}
+
+bool Pad::ReadProbePadEvents(u8 unifiedSlot, ProbePadEventsResult& out_result)
+{
+	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS)
+		return false;
+
+	auto& slot = s_probe_pad_slots[unifiedSlot];
+	out_result.current_completed_polls = slot.completed_polls;
+	out_result.current_vsync_count = static_cast<u32>(g_FrameCount);
+	out_result.dropped = slot.dropped_events;
+	out_result.events.assign(slot.events.begin(), slot.events.end());
+	slot.events.clear();
+	slot.dropped_events = 0;
+	return true;
+}
+
+void Pad::ResetProbePadOverride(u8 unifiedSlot)
+{
+	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS)
+		return;
+	auto& slot = s_probe_pad_slots[unifiedSlot];
+	slot.mode = 0;
+	slot.buttons_le = 0xffffu;
+	slot.rx = 0x7fu;
+	slot.ry = 0x7fu;
+	slot.lx = 0x7fu;
+	slot.ly = 0x7fu;
+	slot.start_poll = 0;
+	slot.end_poll = 0;
+	slot.run_id = 0;
+	slot.poll_in_progress = false;
+	slot.latched_use_probe = false;
+}
+
+void Pad::ResetAllProbePadOverrides()
+{
+	for (u8 i = 0; i < PROBE_PAD_MAX_SLOTS; ++i)
+		ResetProbePadOverride(i);
+}
 
 static const InputBindingInfo s_bindings[] = {
 	// clang-format off
@@ -210,15 +396,94 @@ u8 PadDualshock2::ButtonQuery(u8 commandByte)
 
 u8 PadDualshock2::Poll(u8 commandByte)
 {
-	const u32 buttons = GetButtons();
+	ProbePadSlotState* probe_slot = (this->unifiedSlot < PROBE_PAD_MAX_SLOTS) ? &s_probe_pad_slots[this->unifiedSlot] : nullptr;
+	if (probe_slot && commandBytesReceived == 3)
+	{
+		if (probe_slot->poll_in_progress)
+			FinishProbePoll(*probe_slot);
+
+		const u64 poll_idx = probe_slot->completed_polls;
+		probe_slot->poll_in_progress = true;
+		probe_slot->latched_use_probe = (probe_slot->mode != 0);
+		probe_slot->latched_poll_index = poll_idx;
+		probe_slot->latched_run_id = probe_slot->run_id;
+		probe_slot->latched_pad_mode = static_cast<u8>(this->currentMode);
+		probe_slot->latched_l1_pressure = 0;
+		probe_slot->latched_l1_pressure_sent = 0;
+
+		if (probe_slot->mode == 1)
+		{
+			probe_slot->latched_state = 1;
+			probe_slot->latched_buttons_le = probe_slot->buttons_le;
+			probe_slot->latched_buttons_ds2 = ButtonsLeToDs2(probe_slot->buttons_le);
+			probe_slot->latched_rx = probe_slot->rx;
+			probe_slot->latched_ry = probe_slot->ry;
+			probe_slot->latched_lx = probe_slot->lx;
+			probe_slot->latched_ly = probe_slot->ly;
+		}
+		else if (probe_slot->mode == 2)
+		{
+			if (poll_idx >= probe_slot->start_poll && poll_idx < probe_slot->end_poll)
+			{
+				probe_slot->latched_state = 1;
+				probe_slot->latched_buttons_le = probe_slot->buttons_le;
+				probe_slot->latched_buttons_ds2 = ButtonsLeToDs2(probe_slot->buttons_le);
+				probe_slot->latched_rx = probe_slot->rx;
+				probe_slot->latched_ry = probe_slot->ry;
+				probe_slot->latched_lx = probe_slot->lx;
+				probe_slot->latched_ly = probe_slot->ly;
+			}
+			else if (poll_idx >= probe_slot->end_poll)
+			{
+				probe_slot->latched_state = 2;
+				probe_slot->latched_buttons_le = 0xffffu;
+				probe_slot->latched_buttons_ds2 = 0xffffffffu;
+				probe_slot->latched_rx = Pad::ANALOG_NEUTRAL_POSITION;
+				probe_slot->latched_ry = Pad::ANALOG_NEUTRAL_POSITION;
+				probe_slot->latched_lx = Pad::ANALOG_NEUTRAL_POSITION;
+				probe_slot->latched_ly = Pad::ANALOG_NEUTRAL_POSITION;
+			}
+			else
+			{
+				probe_slot->latched_state = 0;
+				probe_slot->latched_buttons_le = 0xffffu;
+				probe_slot->latched_buttons_ds2 = 0xffffffffu;
+				probe_slot->latched_rx = Pad::ANALOG_NEUTRAL_POSITION;
+				probe_slot->latched_ry = Pad::ANALOG_NEUTRAL_POSITION;
+				probe_slot->latched_lx = Pad::ANALOG_NEUTRAL_POSITION;
+				probe_slot->latched_ly = Pad::ANALOG_NEUTRAL_POSITION;
+			}
+		}
+		else
+		{
+			const u32 host_buttons = GetButtons();
+			probe_slot->latched_state = 0;
+			probe_slot->latched_buttons_ds2 = host_buttons;
+			probe_slot->latched_buttons_le = Ds2ToButtonsLe(host_buttons);
+			probe_slot->latched_rx = this->analogs.rx;
+			probe_slot->latched_ry = this->analogs.ry;
+			probe_slot->latched_lx = this->analogs.lx;
+			probe_slot->latched_ly = this->analogs.ly;
+		}
+	}
+
+	const bool use_probe = probe_slot && probe_slot->poll_in_progress && probe_slot->latched_use_probe;
+	const u32 buttons = use_probe ? probe_slot->latched_buttons_ds2 : GetButtons();
+	const auto get_probe_pressure = [&](u32 bit, u32 input_idx) -> u8 {
+		if (!IsButtonBitSet(buttons, bit))
+			return 0;
+		return use_probe ? 0xffu : GetPressure(input_idx);
+	};
 	u8 largeMotor = 0x00;
 	u8 smallMotor = 0x00;
+	u8 ret = 0x00;
 
 	switch (commandBytesReceived)
 	{
 		case 3:
 			this->vibrationMotors[0] = commandByte;
-			return (buttons >> 8) & 0xff;
+			ret = (buttons >> 8) & 0xff;
+			break;
 		case 4:
 			this->vibrationMotors[1] = commandByte;
 
@@ -262,48 +527,78 @@ u8 PadDualshock2::Poll(u8 commandByte)
 			if (this->currentMode == Pad::Mode::DIGITAL)
 			{
 				g_Sio0.SetAcknowledge(false);
+				if (probe_slot)
+					FinishProbePoll(*probe_slot);
 			}
 
-			return buttons & 0xff;
+			ret = buttons & 0xff;
+			break;
 		case 5:
-			return GetPressure(Inputs::PAD_R_RIGHT);
+			ret = use_probe ? probe_slot->latched_rx : GetPressure(Inputs::PAD_R_RIGHT);
+			break;
 		case 6:
-			return GetPressure(Inputs::PAD_R_UP);
+			ret = use_probe ? probe_slot->latched_ry : GetPressure(Inputs::PAD_R_UP);
+			break;
 		case 7:
-			return GetPressure(Inputs::PAD_L_RIGHT);
+			ret = use_probe ? probe_slot->latched_lx : GetPressure(Inputs::PAD_L_RIGHT);
+			break;
 		case 8:
 			// PS1 mode: If the controller reaches this byte, it is in analog mode and has irrefutably reached the last byte.
 			// There's simply nothing to check, we know it's done and time to stop acknowledgements.
 			g_Sio0.SetAcknowledge(false);
-			return GetPressure(Inputs::PAD_L_UP);
+			ret = use_probe ? probe_slot->latched_ly : GetPressure(Inputs::PAD_L_UP);
+			if (probe_slot && this->currentMode == Pad::Mode::ANALOG)
+				FinishProbePoll(*probe_slot);
+			break;
 		case 9:
-			return IsButtonBitSet(buttons, 13) ? GetPressure(Inputs::PAD_RIGHT) : 0;
+			ret = get_probe_pressure(13, Inputs::PAD_RIGHT);
+			break;
 		case 10:
-			return IsButtonBitSet(buttons, 15) ? GetPressure(Inputs::PAD_LEFT) : 0;
+			ret = get_probe_pressure(15, Inputs::PAD_LEFT);
+			break;
 		case 11:
-			return IsButtonBitSet(buttons, 12) ? GetPressure(Inputs::PAD_UP) : 0;
+			ret = get_probe_pressure(12, Inputs::PAD_UP);
+			break;
 		case 12:
-			return IsButtonBitSet(buttons, 14) ? GetPressure(Inputs::PAD_DOWN) : 0;
+			ret = get_probe_pressure(14, Inputs::PAD_DOWN);
+			break;
 		case 13:
-			return IsButtonBitSet(buttons, 4) ? GetPressure(Inputs::PAD_TRIANGLE) : 0;
+			ret = get_probe_pressure(4, Inputs::PAD_TRIANGLE);
+			break;
 		case 14:
-			return IsButtonBitSet(buttons, 5) ? GetPressure(Inputs::PAD_CIRCLE) : 0;
+			ret = get_probe_pressure(5, Inputs::PAD_CIRCLE);
+			break;
 		case 15:
-			return IsButtonBitSet(buttons, 6) ? GetPressure(Inputs::PAD_CROSS) : 0;
+			ret = get_probe_pressure(6, Inputs::PAD_CROSS);
+			break;
 		case 16:
-			return IsButtonBitSet(buttons, 7) ? GetPressure(Inputs::PAD_SQUARE) : 0;
+			ret = get_probe_pressure(7, Inputs::PAD_SQUARE);
+			break;
 		case 17:
-			return IsButtonBitSet(buttons, 2) ? GetPressure(Inputs::PAD_L1) : 0;
+			ret = get_probe_pressure(2, Inputs::PAD_L1);
+			if (probe_slot)
+			{
+				probe_slot->latched_l1_pressure = ret;
+				probe_slot->latched_l1_pressure_sent = 1;
+			}
+			break;
 		case 18:
-			return IsButtonBitSet(buttons, 3) ? GetPressure(Inputs::PAD_R1) : 0;
+			ret = get_probe_pressure(3, Inputs::PAD_R1);
+			break;
 		case 19:
-			return IsButtonBitSet(buttons, 0) ? GetPressure(Inputs::PAD_L2) : 0;
+			ret = get_probe_pressure(0, Inputs::PAD_L2);
+			break;
 		case 20:
-			return IsButtonBitSet(buttons, 1) ? GetPressure(Inputs::PAD_R2) : 0;
+			ret = get_probe_pressure(1, Inputs::PAD_R2);
+			if (probe_slot && this->currentMode == Pad::Mode::DUALSHOCK2)
+				FinishProbePoll(*probe_slot);
+			break;
+		default:
+			Console.Warning("%s(%02X) Did not reach a valid return path! Returning zero as a failsafe!", __FUNCTION__, commandByte);
+			return 0x00;
 	}
-	
-	Console.Warning("%s(%02X) Did not reach a valid return path! Returning zero as a failsafe!", __FUNCTION__, commandByte);
-	return 0x00;
+
+	return ret;
 }
 
 u8 PadDualshock2::Config(u8 commandByte)
@@ -924,6 +1219,8 @@ bool PadDualshock2::Freeze(StateWrapper& sw)
 	sw.Do(&vibrationMotors);
 	sw.Do(&smallMotorLastConfig);
 	sw.Do(&largeMotorLastConfig);
+	if (sw.IsReading())
+		Pad::ResetProbePadOverride(this->unifiedSlot);
 	return !sw.HasError();
 }
 
@@ -934,6 +1231,8 @@ u8 PadDualshock2::SendCommandByte(u8 commandByte)
 	switch (this->commandBytesReceived)
 	{
 		case 0:
+			if (this->unifiedSlot < PROBE_PAD_MAX_SLOTS && s_probe_pad_slots[this->unifiedSlot].poll_in_progress)
+				FinishProbePoll(s_probe_pad_slots[this->unifiedSlot]);
 			ret = 0x00;
 			break;
 		case 1:

@@ -206,6 +206,52 @@ class Probe:
             voice_events=[event for event in events if ((event["spu2_tick"] - start_tick) & 0xffffffff) < written],
         )
 
+    def set_pad_override(self, port=0, mode=0, buttons_active_low=0xFFFF,
+                         rx=0x7F, ry=0x7F, lx=0x7F, ly=0x7F,
+                         start_offset=0, duration_polls=0, run_id=0):
+        payload = struct.pack(
+            "<BBHBBBBIII",
+            port, mode, buttons_active_low & 0xFFFF,
+            rx & 0xFF, ry & 0xFF, lx & 0xFF, ly & 0xFF,
+            start_offset, duration_polls, run_id,
+        )
+        data = self.call(0x8C, payload)
+        anchor_poll, start_poll, end_poll, vsync_count = struct.unpack("<QQQI", data)
+        return dict(
+            anchor_poll=anchor_poll,
+            start_poll=start_poll,
+            end_poll=end_poll,
+            vsync_count=vsync_count,
+        )
+
+    def read_pad_events(self, port=0):
+        data = self.call(0x8D, struct.pack("<B", port))
+        cur_polls, cur_vsync, count, dropped = struct.unpack_from("<QIII", data, 0)
+        events = []
+        off = 20
+        ev_struct = struct.Struct("<QIIHBBBBBBBB")
+        for _ in range(count):
+            (poll_index, vsync_count, run_id, buttons_le,
+             rx, ry, lx, ly, state, pad_mode, l1_pressure, l1_pressure_sent) = ev_struct.unpack_from(data, off)
+            off += ev_struct.size
+            events.append(dict(
+                poll_index=poll_index,
+                vsync_count=vsync_count,
+                run_id=run_id,
+                buttons_active_low=buttons_le,
+                rx=rx, ry=ry, lx=lx, ly=ly,
+                state=state,
+                pad_mode=pad_mode,
+                l1_pressure=l1_pressure,
+                l1_pressure_sent=bool(l1_pressure_sent),
+            ))
+        return dict(
+            current_completed_polls=cur_polls,
+            current_vsync_count=cur_vsync,
+            dropped=dropped,
+            events=events,
+        )
+
 
 def number(arg):
     return int(arg, 0)
