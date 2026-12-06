@@ -9,6 +9,7 @@
 #include "Elfheader.h"
 #include "R3000A.h"
 #include "SaveState.h"
+#include "SIO/Pad/Pad.h"
 #include "SPU2/defs.h"
 #include "SPU2/spu2.h"
 #include "PINE.h"
@@ -651,13 +652,65 @@ namespace PINEServer
 				std::memcpy(reply.data() + pos, GetMemPtr(address), bytes);
 				return true;
 			}
+			case ProbeOpcode::SetPadOverride:
+			{
+				if (args.size() != 20)
+					return false;
+				const u8 port = args[0];
+				const u8 mode = args[1];
+				const u16 buttons_active_low = ReadProbeValue<u16>(args, 2);
+				const u8 rx = args[4];
+				const u8 ry = args[5];
+				const u8 lx = args[6];
+				const u8 ly = args[7];
+				const u32 start_offset = ReadProbeValue<u32>(args, 8);
+				const u32 duration_polls = ReadProbeValue<u32>(args, 12);
+				const u32 run_id = ReadProbeValue<u32>(args, 16);
+				Pad::ProbePadScheduleResult result = {};
+				if (!Pad::SetProbePadOverride(port, mode, buttons_active_low, rx, ry, lx, ly,
+						start_offset, duration_polls, run_id, result))
+					return false;
+				AppendProbeValue(reply, result.anchor_poll);
+				AppendProbeValue(reply, result.start_poll);
+				AppendProbeValue(reply, result.end_poll);
+				AppendProbeValue(reply, result.vsync_count);
+				return true;
+			}
+			case ProbeOpcode::ReadPadEvents:
+			{
+				if (args.size() != 1)
+					return false;
+				Pad::ProbePadEventsResult result = {};
+				if (!Pad::ReadProbePadEvents(args[0], result))
+					return false;
+				AppendProbeValue(reply, result.current_completed_polls);
+				AppendProbeValue(reply, result.current_vsync_count);
+				AppendProbeValue<u32>(reply, static_cast<u32>(result.events.size()));
+				AppendProbeValue(reply, result.dropped);
+				for (const Pad::ProbePadEvent& ev : result.events)
+				{
+					AppendProbeValue(reply, ev.poll_index);
+					AppendProbeValue(reply, ev.vsync_count);
+					AppendProbeValue(reply, ev.run_id);
+					AppendProbeValue(reply, ev.buttons_active_low);
+					AppendProbeValue(reply, ev.rx);
+					AppendProbeValue(reply, ev.ry);
+					AppendProbeValue(reply, ev.lx);
+					AppendProbeValue(reply, ev.ly);
+					AppendProbeValue(reply, ev.state);
+					AppendProbeValue(reply, ev.pad_mode);
+					AppendProbeValue(reply, ev.l1_pressure);
+					AppendProbeValue(reply, ev.l1_pressure_sent);
+				}
+				return true;
+			}
 		}
 		return false;
 	}
 
 	static IPCBuffer ParseProbeCommand(std::span<const u8> command)
 	{
-		if (command.size() > 9 || !VMManager::HasValidVM())
+		if (command.size() > 32 || !VMManager::HasValidVM())
 			return {5, MakeFailIPC(s_ret_buffer)};
 
 		struct Request
@@ -707,7 +760,10 @@ void PINEServer::MainLoop()
 		bool used_probe = false;
 		ClientLoop(used_probe);
 		if (used_probe)
-			Host::RunOnCPUThread([] { SPU2::ResetProbe(); });
+			Host::RunOnCPUThread([] {
+				SPU2::ResetProbe();
+				Pad::ResetAllProbePadOverrides();
+			});
 
 		Console.WriteLn("PINE: Client disconnected.");
 		safe_close_portable(s_msgsock);
@@ -759,7 +815,7 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::SetInputMask))
+				command.front() <= static_cast<u8>(ProbeOpcode::ReadPadEvents))
 			{
 				used_probe = used_probe || VMManager::HasValidVM();
 				res = ParseProbeCommand(command);

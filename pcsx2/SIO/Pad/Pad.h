@@ -75,4 +75,42 @@ namespace Pad
 	// Sets the state of the specified macro button.
 	void SetMacroButtonState(InputBindingKey& key, u32 pad, u32 index, bool state);
 	void UpdateMacroButtons();
+
+	struct ProbePadEvent
+	{
+		u64 poll_index;
+		u32 vsync_count;
+		u32 run_id;
+		u16 buttons_active_low;
+		u8 rx;
+		u8 ry;
+		u8 lx;
+		u8 ly;
+		u8 state; // 0 = neutral/host, 1 = override active, 2 = scheduled release edge
+		u8 pad_mode;
+		u8 l1_pressure; // actual byte returned at commandBytesReceived == 17 (0 if not requested)
+		u8 l1_pressure_sent; // 1 if commandBytesReceived == 17 was requested in this poll, else 0
+	};
+
+	struct ProbePadScheduleResult
+	{
+		u64 anchor_poll;
+		u64 start_poll;
+		u64 end_poll;
+		u32 vsync_count;
+	};
+
+	struct ProbePadEventsResult
+	{
+		u64 current_completed_polls;
+		u32 current_vsync_count;
+		u32 dropped;
+		std::vector<ProbePadEvent> events;
+	};
+
+	bool SetProbePadOverride(u8 unifiedSlot, u8 mode, u16 buttons_active_low, u8 rx, u8 ry, u8 lx, u8 ly,
+		u32 start_offset, u32 duration_polls, u32 run_id, ProbePadScheduleResult& out_result);
+	bool ReadProbePadEvents(u8 unifiedSlot, ProbePadEventsResult& out_result);
+	void ResetProbePadOverride(u8 unifiedSlot);
+	void ResetAllProbePadOverrides();
 }; // namespace Pad

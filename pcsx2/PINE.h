@@ -30,6 +30,8 @@ namespace PINEServer
 		StartMixTrace = 0x89,
 		ReadMixTrace = 0x8a,
 		SetInputMask = 0x8b,
+		SetPadOverride = 0x8c,
+		ReadPadEvents = 0x8d,
 	};
 	bool IsInitialized();
 	int GetSlot();
