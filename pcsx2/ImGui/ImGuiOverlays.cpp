@@ -1829,30 +1829,49 @@ namespace ProbeOverlayUI
 		std::vector<Toggle> s_toggles;
 		std::vector<std::string> s_lines;
 		std::vector<std::pair<u8, u8>> s_pending_events;
+		std::function<void()> s_state_changed_cb;
+
+		void NotifyStateChanged(const std::function<void()>& cb)
+		{
+			if (cb)
+				cb();
+		}
 	} // namespace
 
 	void SetVisible(bool visible)
 	{
-		const std::lock_guard lock(s_mutex);
-		s_visible = visible;
+		std::function<void()> cb;
+		{
+			const std::lock_guard lock(s_mutex);
+			if (s_visible == visible)
+				return;
+			s_visible = visible;
+			cb = s_state_changed_cb;
+		}
+		NotifyStateChanged(cb);
 	}
 
 	void SetState(bool visible, std::string title, std::vector<Toggle> toggles, std::vector<std::string> lines)
 	{
-		const std::lock_guard lock(s_mutex);
-		// Preserve any unpolled click states so a background refresh never flickers a user toggle.
-		for (const auto& [ev_id, ev_state] : s_pending_events)
+		std::function<void()> cb;
 		{
-			for (Toggle& t : toggles)
+			const std::lock_guard lock(s_mutex);
+			// Preserve any unpolled click states so a background refresh never flickers a user toggle.
+			for (const auto& [ev_id, ev_state] : s_pending_events)
 			{
-				if (t.id == ev_id)
-					t.state = (ev_state != 0);
+				for (Toggle& t : toggles)
+				{
+					if (t.id == ev_id)
+						t.state = (ev_state != 0);
+				}
 			}
+			s_visible = visible;
+			s_title = title.empty() ? std::string("Probe Overlay") : std::move(title);
+			s_toggles = std::move(toggles);
+			s_lines = std::move(lines);
+			cb = s_state_changed_cb;
 		}
-		s_visible = visible;
-		s_title = title.empty() ? std::string("Probe Overlay") : std::move(title);
-		s_toggles = std::move(toggles);
-		s_lines = std::move(lines);
+		NotifyStateChanged(cb);
 	}
 
 	void PollEvents(bool& out_visible, std::vector<std::pair<u8, u8>>& out_events)
@@ -1863,14 +1882,53 @@ namespace ProbeOverlayUI
 		s_pending_events.clear();
 	}
 
-	void Clear()
+	void GetSnapshot(Snapshot& out_snapshot)
 	{
 		const std::lock_guard lock(s_mutex);
-		s_visible = false;
-		s_title = "Probe Overlay";
-		s_toggles.clear();
-		s_lines.clear();
-		s_pending_events.clear();
+		out_snapshot.visible = s_visible;
+		out_snapshot.title = s_title;
+		out_snapshot.toggles = s_toggles;
+		out_snapshot.lines = s_lines;
+	}
+
+	void RecordToggleEvent(u8 id, bool state)
+	{
+		const std::lock_guard lock(s_mutex);
+		for (Toggle& t : s_toggles)
+		{
+			if (t.id == id)
+				t.state = state;
+		}
+		s_pending_events.emplace_back(id, static_cast<u8>(state ? 1 : 0));
+	}
+
+	void SetStateChangedCallback(std::function<void()> callback)
+	{
+		std::function<void()> cb;
+		bool has_visible = false;
+		{
+			const std::lock_guard lock(s_mutex);
+			s_state_changed_cb = std::move(callback);
+			cb = s_state_changed_cb;
+			has_visible = s_visible;
+		}
+		if (has_visible)
+			NotifyStateChanged(cb);
+	}
+
+	void Clear()
+	{
+		std::function<void()> cb;
+		{
+			const std::lock_guard lock(s_mutex);
+			s_visible = false;
+			s_title = "Probe Overlay";
+			s_toggles.clear();
+			s_lines.clear();
+			s_pending_events.clear();
+			cb = s_state_changed_cb;
+		}
+		NotifyStateChanged(cb);
 	}
 
 	void Draw()
@@ -1881,7 +1939,8 @@ namespace ProbeOverlayUI
 		std::vector<std::string> lines;
 		{
 			const std::lock_guard lock(s_mutex);
-			if (!s_visible)
+			// When a host window (e.g. detached Qt tool window) owns presentation, skip in-viewport ImGui drawing.
+			if (s_state_changed_cb || !s_visible)
 				return;
 			visible = s_visible;
 			title = s_title;

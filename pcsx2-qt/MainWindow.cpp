@@ -9,6 +9,7 @@
 #include "GameList/GameListRefreshThread.h"
 #include "GameList/GameListWidget.h"
 #include "LogWindow.h"
+#include "ProbeOverlayWindow.h"
 #include "MainWindow.h"
 #include "QtHost.h"
 #include "QtUtils.h"
@@ -161,6 +162,7 @@ void MainWindow::initialize()
 	setupAdditionalUi();
 	connectSignals();
 	connectVMThreadSignals(g_emu_thread);
+	ProbeOverlayWindow::initialize(this);
 
 	restoreStateFromConfig();
 	switchToGameListView();
@@ -841,6 +843,7 @@ void MainWindow::destroySubWindows()
 	SettingsWindow::closeGamePropertiesDialogs();
 
 	LogWindow::destroy();
+	ProbeOverlayWindow::destroy(this);
 }
 
 void MainWindow::onScreenshotActionTriggered()
