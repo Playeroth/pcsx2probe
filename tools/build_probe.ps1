@@ -1,0 +1,44 @@
+<#
+.SYNOPSIS
+    Builds pcsx2-qt (Release) from build-msvc and deploys the executable into the active runtime directory.
+.EXAMPLE
+    .\tools\build_probe.ps1
+.EXAMPLE
+    .\tools\build_probe.ps1 -Config Debug -DeployDir "build\probe-runtime-pad-override"
+#>
+[CmdletBinding()]
+param(
+    [string]$BuildDir = "build-msvc",
+    [string]$Config = "Release",
+    [string]$DeployDir = "build\probe-runtime-pad-override",
+    [string]$DeployName = "pcsx2-qtx64.exe"
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$BuildPath = Join-Path $RepoRoot $BuildDir
+$ExeOut = Join-Path $BuildPath "pcsx2-qt\$Config\pcsx2-qt.exe"
+$DeployPath = Join-Path $RepoRoot $DeployDir
+$DestExe = Join-Path $DeployPath $DeployName
+
+if (-not (Test-Path -LiteralPath (Join-Path $BuildPath "CMakeCache.txt"))) {
+    throw "CMake build directory not configured: $BuildPath"
+}
+
+& cmake --build $BuildPath --config $Config --target pcsx2-qt -- /m
+if ($LASTEXITCODE -ne 0) {
+    throw "cmake --build failed with exit code $LASTEXITCODE"
+}
+
+if (-not (Test-Path -LiteralPath $ExeOut)) {
+    throw "Expected output executable not found: $ExeOut"
+}
+
+if (Test-Path -LiteralPath $DeployPath) {
+    Copy-Item -LiteralPath $ExeOut -Destination $DestExe -Force
+    Write-Host ("Deployed {0} -> {1}" -f $ExeOut, $DestExe) -ForegroundColor Green
+} else {
+    Write-Warning "Deploy directory not found ($DeployPath); built binary is at $ExeOut"
+}

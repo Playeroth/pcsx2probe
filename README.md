@@ -33,6 +33,14 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 | `0x8F` | `PollProbeOverlay` | Query overlay visibility and drain pending checkbox toggle events. |
 | `0x90` | `WriteEECode32` | Write a 32-bit aligned word to EE RAM and invalidate the corresponding recompiler cache entry. |
 
+## Building & Deploying (`build-msvc`)
+
+```powershell
+.\tools\build_probe.ps1
+```
+
+Builds `pcsx2-qt` (`Release`) from `build-msvc` and copies `pcsx2-qt.exe` to `build\probe-runtime-pad-override\pcsx2-qtx64.exe`.
+
 ---
 
 # PCSX2
