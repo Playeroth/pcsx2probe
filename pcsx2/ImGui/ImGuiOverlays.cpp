@@ -43,6 +43,7 @@
 
 #include <array>
 #include <cmath>
+#include <mutex>
 #include <limits>
 #include <span>
 #include <tuple>
@@ -1815,7 +1816,133 @@ void ImGuiManager::RenderOverlays()
 	DrawInputsOverlay(scale, margin, spacing);
 	if (SaveStateSelectorUI::s_open)
 		SaveStateSelectorUI::Draw();
+	ProbeOverlayUI::Draw();
 }
+
+namespace ProbeOverlayUI
+{
+	namespace
+	{
+		std::mutex s_mutex;
+		bool s_visible = false;
+		std::string s_title = "Probe Overlay";
+		std::vector<Toggle> s_toggles;
+		std::vector<std::string> s_lines;
+		std::vector<std::pair<u8, u8>> s_pending_events;
+	} // namespace
+
+	void SetVisible(bool visible)
+	{
+		const std::lock_guard lock(s_mutex);
+		s_visible = visible;
+	}
+
+	void SetState(bool visible, std::string title, std::vector<Toggle> toggles, std::vector<std::string> lines)
+	{
+		const std::lock_guard lock(s_mutex);
+		// Preserve any unpolled click states so a background refresh never flickers a user toggle.
+		for (const auto& [ev_id, ev_state] : s_pending_events)
+		{
+			for (Toggle& t : toggles)
+			{
+				if (t.id == ev_id)
+					t.state = (ev_state != 0);
+			}
+		}
+		s_visible = visible;
+		s_title = title.empty() ? std::string("Probe Overlay") : std::move(title);
+		s_toggles = std::move(toggles);
+		s_lines = std::move(lines);
+	}
+
+	void PollEvents(bool& out_visible, std::vector<std::pair<u8, u8>>& out_events)
+	{
+		const std::lock_guard lock(s_mutex);
+		out_visible = s_visible;
+		out_events.swap(s_pending_events);
+		s_pending_events.clear();
+	}
+
+	void Clear()
+	{
+		const std::lock_guard lock(s_mutex);
+		s_visible = false;
+		s_title = "Probe Overlay";
+		s_toggles.clear();
+		s_lines.clear();
+		s_pending_events.clear();
+	}
+
+	void Draw()
+	{
+		bool visible = false;
+		std::string title;
+		std::vector<Toggle> toggles;
+		std::vector<std::string> lines;
+		{
+			const std::lock_guard lock(s_mutex);
+			if (!s_visible)
+				return;
+			visible = s_visible;
+			title = s_title;
+			toggles = s_toggles;
+			lines = s_lines;
+		}
+		if (!visible)
+			return;
+
+		const float scale = ImGuiManager::GetGlobalScale();
+		const float margin = std::ceil(GSConfig.OsdMargin * scale);
+		ImGui::SetNextWindowPos(ImVec2(ImGuiManager::GetWindowWidth() - margin, margin), ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
+		ImGui::SetNextWindowBgAlpha(0.78f);
+
+		const std::string window_id = fmt::format("{}###ProbeOverlay", title);
+		constexpr ImGuiWindowFlags flags =
+			ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+			ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+
+		std::vector<std::pair<u8, u8>> clicked;
+		if (ImGui::Begin(window_id.c_str(), nullptr, flags))
+		{
+			for (Toggle& t : toggles)
+			{
+				const std::string cb_label = fmt::format("{}##probe_t_{}", t.label, t.id);
+				if (ImGui::Checkbox(cb_label.c_str(), &t.state))
+					clicked.emplace_back(t.id, static_cast<u8>(t.state ? 1 : 0));
+			}
+
+			if (!lines.empty())
+			{
+				if (!toggles.empty())
+					ImGui::Separator();
+
+				ImFont* const fixed_font = ImGuiManager::GetFixedFont();
+				const float font_size = ImGuiManager::GetFontSizeStandard();
+				if (fixed_font)
+					ImGui::PushFont(fixed_font, font_size);
+				for (const std::string& line : lines)
+					ImGui::TextUnformatted(line.c_str(), line.c_str() + line.size());
+				if (fixed_font)
+					ImGui::PopFont();
+			}
+		}
+		ImGui::End();
+
+		if (!clicked.empty())
+		{
+			const std::lock_guard lock(s_mutex);
+			for (const auto& [ev_id, ev_state] : clicked)
+			{
+				for (Toggle& t : s_toggles)
+				{
+					if (t.id == ev_id)
+						t.state = (ev_state != 0);
+				}
+				s_pending_events.emplace_back(ev_id, ev_state);
+			}
+		}
+	}
+} // namespace ProbeOverlayUI
 
 std::string SaveStateSelectorUI::GetSaveStateTimestampSummary(const std::time_t& modification_time)
 {

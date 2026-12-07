@@ -6,8 +6,10 @@
 #include "Counters.h"
 #include "IopMem.h"
 #include "Host.h"
+#include "ImGui/ImGuiOverlays.h"
 #include "Elfheader.h"
 #include "R3000A.h"
+#include "R5900.h"
 #include "SaveState.h"
 #include "SIO/Pad/Pad.h"
 #include "SPU2/defs.h"
@@ -704,12 +706,128 @@ namespace PINEServer
 				}
 				return true;
 			}
+			case ProbeOpcode::WriteEECode32:
+			{
+				if (args.size() != 8)
+					return false;
+				const u32 address = ReadProbeValue<u32>(args);
+				if ((address & 3) != 0)
+					return false;
+				const u32 value = ReadProbeValue<u32>(args, 4);
+				if (!vtlb_ramWrite<mem32_t>(address, value))
+					return false;
+				if (Cpu)
+					Cpu->Clear(address, 1);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	static bool ParseOverlayCommandDirect(std::span<const u8> command, std::vector<u8>& reply)
+	{
+		const auto op = static_cast<ProbeOpcode>(command.front());
+		const auto args = command.subspan(1);
+		if (op == ProbeOpcode::SetProbeOverlay)
+		{
+			if (args.empty() || command.size() > 8192)
+				return false;
+			if (args.size() == 1 && args[0] == 0)
+			{
+				ProbeOverlayUI::SetVisible(false);
+				return true;
+			}
+			size_t pos = 0;
+			const bool visible = (args[pos++] != 0);
+			if (pos >= args.size())
+				return false;
+			const u8 title_len = args[pos++];
+			if (pos + title_len > args.size())
+				return false;
+			std::string title(reinterpret_cast<const char*>(args.data() + pos), title_len);
+			pos += title_len;
+
+			if (pos >= args.size())
+				return false;
+			const u8 toggle_count = args[pos++];
+			if (toggle_count > 16)
+				return false;
+			std::vector<ProbeOverlayUI::Toggle> toggles;
+			toggles.reserve(toggle_count);
+			for (u8 i = 0; i < toggle_count; ++i)
+			{
+				if (pos + 3 > args.size())
+					return false;
+				ProbeOverlayUI::Toggle t;
+				t.id = args[pos++];
+				t.state = (args[pos++] != 0);
+				const u8 label_len = args[pos++];
+				if (pos + label_len > args.size())
+					return false;
+				t.label.assign(reinterpret_cast<const char*>(args.data() + pos), label_len);
+				pos += label_len;
+				toggles.push_back(std::move(t));
+			}
+
+			if (pos >= args.size())
+				return false;
+			const u8 line_count = args[pos++];
+			if (line_count > 32)
+				return false;
+			std::vector<std::string> lines;
+			lines.reserve(line_count);
+			for (u8 i = 0; i < line_count; ++i)
+			{
+				if (pos >= args.size())
+					return false;
+				const u8 text_len = args[pos++];
+				if (pos + text_len > args.size())
+					return false;
+				lines.emplace_back(reinterpret_cast<const char*>(args.data() + pos), text_len);
+				pos += text_len;
+			}
+			if (pos != args.size())
+				return false;
+
+			ProbeOverlayUI::SetState(visible, std::move(title), std::move(toggles), std::move(lines));
+			return true;
+		}
+		if (op == ProbeOpcode::PollProbeOverlay)
+		{
+			if (!args.empty())
+				return false;
+			bool visible = false;
+			std::vector<std::pair<u8, u8>> events;
+			ProbeOverlayUI::PollEvents(visible, events);
+			const u8 count = static_cast<u8>(std::min<size_t>(events.size(), 255));
+			AppendProbeValue<u8>(reply, visible ? 1 : 0);
+			AppendProbeValue<u8>(reply, count);
+			for (u8 i = 0; i < count; ++i)
+			{
+				AppendProbeValue<u8>(reply, events[i].first);
+				AppendProbeValue<u8>(reply, events[i].second);
+			}
+			return true;
 		}
 		return false;
 	}
 
 	static IPCBuffer ParseProbeCommand(std::span<const u8> command)
 	{
+		if (command.empty())
+			return {5, MakeFailIPC(s_ret_buffer)};
+
+		const auto op = static_cast<ProbeOpcode>(command.front());
+		if (op == ProbeOpcode::SetProbeOverlay || op == ProbeOpcode::PollProbeOverlay)
+		{
+			std::vector<u8> reply(5);
+			if (!ParseOverlayCommandDirect(command, reply))
+				return {5, MakeFailIPC(s_ret_buffer)};
+			const u32 size = static_cast<u32>(reply.size());
+			MakeOkIPC(reply, size);
+			return {static_cast<int>(size), std::move(reply)};
+		}
+
 		if (command.size() > 32 || !VMManager::HasValidVM())
 			return {5, MakeFailIPC(s_ret_buffer)};
 
@@ -760,10 +878,13 @@ void PINEServer::MainLoop()
 		bool used_probe = false;
 		ClientLoop(used_probe);
 		if (used_probe)
+		{
+			ProbeOverlayUI::Clear();
 			Host::RunOnCPUThread([] {
 				SPU2::ResetProbe();
 				Pad::ResetAllProbePadOverrides();
 			});
+		}
 
 		Console.WriteLn("PINE: Client disconnected.");
 		safe_close_portable(s_msgsock);
@@ -815,9 +936,11 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::ReadPadEvents))
+				command.front() <= static_cast<u8>(ProbeOpcode::WriteEECode32))
 			{
-				used_probe = used_probe || VMManager::HasValidVM();
+				const auto op = static_cast<ProbeOpcode>(command.front());
+				used_probe = used_probe || VMManager::HasValidVM() ||
+					op == ProbeOpcode::SetProbeOverlay || op == ProbeOpcode::PollProbeOverlay;
 				res = ParseProbeCommand(command);
 			}
 			else

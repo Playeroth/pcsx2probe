@@ -29,6 +29,9 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 | `0x8B` | `SetInputMask` | Mask/unmask SPU2 input channels. |
 | `0x8C` | `SetPadOverride` | Schedule deterministic virtual DualShock 2 pad overrides per SIO2 poll. |
 | `0x8D` | `ReadPadEvents` | Drain recorded SIO2 pad poll events. |
+| `0x8E` | `SetProbeOverlay` | Display, hide, or update a generic ImGui overlay panel (title, checkboxes, text lines). |
+| `0x8F` | `PollProbeOverlay` | Query overlay visibility and drain pending checkbox toggle events. |
+| `0x90` | `WriteEECode32` | Write a 32-bit aligned word to EE RAM and invalidate the corresponding recompiler cache entry. |
 
 ---
 
