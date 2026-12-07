@@ -29,13 +29,13 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 | `0x8B` | `SetInputMask` | Mask/unmask SPU2 input channels. |
 | `0x8C` | `SetPadOverride` | Schedule deterministic virtual DualShock 2 pad overrides per SIO2 poll. |
 | `0x8D` | `ReadPadEvents` | Drain recorded SIO2 pad poll events. |
-| `0x8E` | `SetProbeOverlay` | Display, hide, or update a generic ImGui overlay panel (title, checkboxes, text lines). |
+| `0x8E` | `SetProbeOverlay` | Display, hide, or update a generic probe tool panel (detached Qt6 window in GUI mode; ImGui fallback in no-GUI mode) with title, checkboxes, and monospace text lines. |
 | `0x8F` | `PollProbeOverlay` | Query overlay visibility and drain pending checkbox toggle events. |
 | `0x90` | `WriteEECode32` | Write a 32-bit aligned word to EE RAM and invalidate the corresponding recompiler cache entry. |
 
-### Remote ImGui Overlay Protocol (`0x8E` / `0x8F`)
+### Remote Probe Window Protocol (`0x8E` / `0x8F`)
 
-`SetProbeOverlay` (`0x8E`) and `PollProbeOverlay` (`0x8F`) execute directly on the PINE socket thread against mutex-guarded `ProbeOverlayUI` state (up to 8192 bytes, no VM-pause stall), render with `ImGuiWindowFlags_NoNav` (clicks never steal emulator keyboard/gamepad input), and auto-clear on PINE disconnect or `ImGuiManager::Shutdown(true)`:
+`SetProbeOverlay` (`0x8E`) and `PollProbeOverlay` (`0x8F`) execute directly on the PINE socket thread against mutex-guarded `ProbeOverlayUI` state (up to 8192 bytes, no VM-pause stall), present in a detached native Qt6 tool window (`pcsx2-qt/ProbeOverlayWindow.{h,cpp}`, positioned beside the main window with `Qt::WA_ShowWithoutActivating` and selectable monospace text; falls back to in-viewport ImGui with `ImGuiWindowFlags_NoNav` only in no-GUI mode), and auto-clear on PINE disconnect or `ImGuiManager::Shutdown(true)`:
 
 - **`0x8E` Hide shorthand:** `[0x00]` (1 byte) hides the window without clearing pending click events or stored lines/toggles.
 - **`0x8E` Full update:** `[0x01, u8 title_len, title..., u8 toggle_count (<=16), (u8 id, u8 state, u8 label_len, label...)..., u8 line_count (<=32), (u8 text_len, text...)...]`. Preserves any unpolled click-queue state for matching toggle IDs.

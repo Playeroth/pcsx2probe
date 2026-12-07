@@ -5,7 +5,9 @@
 
 #include "ImGuiManager.h"
 #include "Config.h"
+#include "common/SmallString.h"
 
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,9 +65,20 @@ namespace ProbeOverlayUI
 		std::string label;
 	};
 
+	struct Snapshot
+	{
+		bool visible = false;
+		std::string title;
+		std::vector<Toggle> toggles;
+		std::vector<std::string> lines;
+	};
+
 	void SetVisible(bool visible);
 	void SetState(bool visible, std::string title, std::vector<Toggle> toggles, std::vector<std::string> lines);
 	void PollEvents(bool& out_visible, std::vector<std::pair<u8, u8>>& out_events);
+	void GetSnapshot(Snapshot& out_snapshot);
+	void RecordToggleEvent(u8 id, bool state);
+	void SetStateChangedCallback(std::function<void()> callback);
 	void Clear();
 	void Draw();
 } // namespace ProbeOverlayUI

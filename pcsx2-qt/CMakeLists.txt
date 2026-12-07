@@ -25,6 +25,8 @@ target_sources(pcsx2-qt PRIVATE
 	EarlyHardwareCheck.cpp
 	LogWindow.cpp
 	LogWindow.h
+	ProbeOverlayWindow.cpp
+	ProbeOverlayWindow.h
 	MainWindow.cpp
 	MainWindow.h
 	MainWindow.ui
