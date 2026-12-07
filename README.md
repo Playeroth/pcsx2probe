@@ -33,6 +33,15 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 | `0x8F` | `PollProbeOverlay` | Query overlay visibility and drain pending checkbox toggle events. |
 | `0x90` | `WriteEECode32` | Write a 32-bit aligned word to EE RAM and invalidate the corresponding recompiler cache entry. |
 
+### Remote ImGui Overlay Protocol (`0x8E` / `0x8F`)
+
+`SetProbeOverlay` (`0x8E`) and `PollProbeOverlay` (`0x8F`) execute directly on the PINE socket thread against mutex-guarded `ProbeOverlayUI` state (up to 8192 bytes, no VM-pause stall), render with `ImGuiWindowFlags_NoNav` (clicks never steal emulator keyboard/gamepad input), and auto-clear on PINE disconnect or `ImGuiManager::Shutdown(true)`:
+
+- **`0x8E` Hide shorthand:** `[0x00]` (1 byte) hides the window without clearing pending click events or stored lines/toggles.
+- **`0x8E` Full update:** `[0x01, u8 title_len, title..., u8 toggle_count (<=16), (u8 id, u8 state, u8 label_len, label...)..., u8 line_count (<=32), (u8 text_len, text...)...]`. Preserves any unpolled click-queue state for matching toggle IDs.
+- **`0x8F` Poll reply:** `[u8 visible, u8 event_count, (u8 toggle_id, u8 new_state)...]`.
+- **`0x90` EE code write:** `[u32 addr (4-byte aligned), u32 value]` — writes EE RAM on the CPU thread and calls `Cpu->Clear(addr, 1)`.
+
 ## Building & Deploying (`build-msvc`)
 
 ```powershell
