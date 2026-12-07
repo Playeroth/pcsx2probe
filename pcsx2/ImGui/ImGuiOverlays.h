@@ -6,6 +6,10 @@
 #include "ImGuiManager.h"
 #include "Config.h"
 
+#include <string>
+#include <utility>
+#include <vector>
+
 struct ImVec2;
 
 namespace ImGuiManager
@@ -49,3 +53,19 @@ namespace InputRecordingUI
 }
 
 extern InputRecordingUI::InputRecordingData g_InputRecordingData;
+
+namespace ProbeOverlayUI
+{
+	struct Toggle
+	{
+		u8 id = 0;
+		bool state = false;
+		std::string label;
+	};
+
+	void SetVisible(bool visible);
+	void SetState(bool visible, std::string title, std::vector<Toggle> toggles, std::vector<std::string> lines);
+	void PollEvents(bool& out_visible, std::vector<std::pair<u8, u8>>& out_events);
+	void Clear();
+	void Draw();
+} // namespace ProbeOverlayUI

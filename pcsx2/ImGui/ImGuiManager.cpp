@@ -231,7 +231,10 @@ void ImGuiManager::Shutdown(bool clear_state)
 	ImGuiFullscreen::SetFont(nullptr);
 	SaveStateSelectorUI::DestroyTextures();
 	if (clear_state)
+	{
+		ProbeOverlayUI::Clear();
 		s_fullscreen_ui_was_initialized = false;
+	}
 
 	g_gs_device->DestroyImGuiTextures();
 

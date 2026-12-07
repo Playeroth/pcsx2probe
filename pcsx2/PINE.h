@@ -32,6 +32,9 @@ namespace PINEServer
 		SetInputMask = 0x8b,
 		SetPadOverride = 0x8c,
 		ReadPadEvents = 0x8d,
+		SetProbeOverlay = 0x8e,
+		PollProbeOverlay = 0x8f,
+		WriteEECode32 = 0x90,
 	};
 	bool IsInitialized();
 	int GetSlot();
