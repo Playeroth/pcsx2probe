@@ -18,9 +18,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$BuildPath = Join-Path $RepoRoot $BuildDir
+$BuildPath = if ([System.IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $RepoRoot $BuildDir }
 $ExeOut = Join-Path $BuildPath "pcsx2-qt\$Config\pcsx2-qt.exe"
-$DeployPath = Join-Path $RepoRoot $DeployDir
+$DeployPath = if ([System.IO.Path]::IsPathRooted($DeployDir)) { $DeployDir } else { Join-Path $RepoRoot $DeployDir }
 $DestExe = Join-Path $DeployPath $DeployName
 
 if (-not (Test-Path -LiteralPath (Join-Path $BuildPath "CMakeCache.txt"))) {
