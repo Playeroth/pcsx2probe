@@ -35,6 +35,11 @@ namespace PINEServer
 		SetProbeOverlay = 0x8e,
 		PollProbeOverlay = 0x8f,
 		WriteEECode32 = 0x90,
+		SetPadSchedule = 0x91,
+		ReadPadScheduleStatus = 0x92,
+		SetGSPrimTap = 0x93,
+		ReadGSPrimFrame = 0x94,
+		CaptureGSFrame = 0x95,
 	};
 	bool IsInitialized();
 	int GetSlot();
