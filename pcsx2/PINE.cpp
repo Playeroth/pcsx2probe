@@ -14,6 +14,9 @@
 #include "SIO/Pad/Pad.h"
 #include "SPU2/defs.h"
 #include "SPU2/spu2.h"
+#include "GS/GSProbeTap.h"
+#include "MTGS.h"
+#include "common/Image.h"
 #include "PINE.h"
 #include "VMManager.h"
 #include "vtlb.h"
@@ -130,10 +133,9 @@ namespace PINEServer
 #define MAX_IPC_SIZE 650000
 
 	/**
-	 * Maximum memory used by an IPC message reply.
-	 * Equivalent to 50,000 Read64 replies.
+	 * Maximum memory used by an IPC message reply (2,000,000 bytes).
 	 */
-#define MAX_IPC_RETURN_SIZE 450000
+#define MAX_IPC_RETURN_SIZE 2000000
 
 	/**
 	 * IPC return buffer.
@@ -720,6 +722,196 @@ namespace PINEServer
 					Cpu->Clear(address, 1);
 				return true;
 			}
+			case ProbeOpcode::SetPadSchedule:
+			{
+				if (args.size() < 12)
+					return false;
+				const u8 port = args[0];
+				const u8 mode = args[1];
+				const u32 tick_ee_addr = ReadProbeValue<u32>(args, 2);
+				const u32 run_id = ReadProbeValue<u32>(args, 6);
+				const u16 seg_count = ReadProbeValue<u16>(args, 10);
+				if (seg_count > 64 || args.size() != 12 + static_cast<size_t>(seg_count) * 10)
+					return false;
+				std::vector<Pad::ProbePadScheduleSegment> segments;
+				segments.reserve(seg_count);
+				for (u16 i = 0; i < seg_count; ++i)
+				{
+					const size_t off = 12 + static_cast<size_t>(i) * 10;
+					segments.push_back(Pad::ProbePadScheduleSegment{
+						ReadProbeValue<u32>(args, off),
+						ReadProbeValue<u16>(args, off + 4),
+						args[off + 6],
+						args[off + 7],
+						args[off + 8],
+						args[off + 9],
+					});
+				}
+				Pad::ProbePadTickScheduleResult result = {};
+				if (!Pad::SetProbePadSchedule(port, mode, tick_ee_addr, run_id, segments, result))
+					return false;
+				AppendProbeValue(reply, result.active);
+				AppendProbeValue(reply, result.anchor_tick);
+				AppendProbeValue(reply, result.tick_index);
+				AppendProbeValue(reply, result.total_ticks);
+				AppendProbeValue(reply, result.run_id);
+				AppendProbeValue(reply, result.vsync_count);
+				return true;
+			}
+			case ProbeOpcode::ReadPadScheduleStatus:
+			{
+				if (args.size() != 1)
+					return false;
+				Pad::ProbePadTickScheduleResult result = {};
+				if (!Pad::ReadProbePadScheduleStatus(args[0], result))
+					return false;
+				AppendProbeValue(reply, result.active);
+				AppendProbeValue(reply, result.anchor_tick);
+				AppendProbeValue(reply, result.tick_index);
+				AppendProbeValue(reply, result.total_ticks);
+				AppendProbeValue(reply, result.run_id);
+				AppendProbeValue(reply, result.vsync_count);
+				return true;
+			}
+			case ProbeOpcode::SetGSPrimTap:
+			{
+				if (args.size() != 5)
+					return false;
+				const bool enable = (args[0] != 0);
+				const u8 prim_mask = args[1];
+				const u8 flags = args[2];
+				const u16 max_prims = ReadProbeValue<u16>(args, 3);
+				const u32 frame_seq = GSProbeTap::SetConfig(enable, prim_mask, flags, max_prims);
+				AppendProbeValue<u8>(reply, enable ? 1 : 0);
+				AppendProbeValue(reply, frame_seq);
+				return true;
+			}
+			case ProbeOpcode::ReadGSPrimFrame:
+			{
+				if (!args.empty())
+					return false;
+				GSProbeTap::FrameSnapshot snap;
+				GSProbeTap::ReadLatestFrame(snap);
+				const size_t header_pos = reply.size();
+				AppendProbeValue<u16>(reply, 2);
+				AppendProbeValue(reply, snap.frame_seq);
+				AppendProbeValue(reply, snap.gs_vsync_count);
+				AppendProbeValue(reply, snap.disp_w);
+				AppendProbeValue(reply, snap.disp_h);
+				AppendProbeValue(reply, snap.fb_bp);
+				AppendProbeValue(reply, snap.total_prims);
+				AppendProbeValue<u32>(reply, 0); // returned_prims (patched below)
+				AppendProbeValue(reply, snap.dropped_prims);
+				AppendProbeValue(reply, snap.head_evicted_prims);
+
+				u32 returned_prims = 0;
+				u32 dropped_prims = snap.dropped_prims;
+				u32 head_evicted_prims = snap.head_evicted_prims;
+				const size_t budget = MAX_IPC_RETURN_SIZE - 1024;
+				const bool keep_tail = (snap.flags & GSProbeTap::FLAG_KEEP_TAIL) != 0;
+				size_t start_idx = 0;
+				if (keep_tail)
+				{
+					const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
+					size_t used = 0;
+					start_idx = snap.prims.size();
+					for (size_t i = snap.prims.size(); i > 0; --i)
+					{
+						const GSProbeTap::PrimRecord& rec = snap.prims[i - 1];
+						if (rec.vertices.size() > 65535)
+						{
+							start_idx = i - 1;
+							continue;
+						}
+						const size_t rec_bytes = 80 + rec.vertices.size() * 24;
+						if (used + rec_bytes > avail)
+							break;
+						used += rec_bytes;
+						start_idx = i - 1;
+					}
+					head_evicted_prims += static_cast<u32>(start_idx);
+					reply.reserve(reply.size() + used);
+				}
+
+				for (size_t i = start_idx; i < snap.prims.size(); ++i)
+				{
+					const GSProbeTap::PrimRecord& rec = snap.prims[i];
+					if (rec.vertices.size() > 65535)
+					{
+						dropped_prims++;
+						continue;
+					}
+					const size_t rec_bytes = 80 + rec.vertices.size() * 24;
+					if (reply.size() + rec_bytes > budget)
+					{
+						dropped_prims += static_cast<u32>(snap.prims.size() - i);
+						break;
+					}
+					AppendProbeValue(reply, rec.draw_order);
+					AppendProbeValue(reply, rec.prim_type);
+					AppendProbeValue(reply, rec.prim_flags);
+					AppendProbeValue<u16>(reply, static_cast<u16>(rec.vertices.size()));
+					AppendProbeValue(reply, rec.tex0);
+					AppendProbeValue(reply, rec.clamp);
+					AppendProbeValue(reply, rec.alpha);
+					AppendProbeValue(reply, rec.test);
+					AppendProbeValue(reply, rec.frame);
+					AppendProbeValue(reply, rec.zbuf);
+					AppendProbeValue(reply, rec.scissor);
+					AppendProbeValue(reply, rec.tex1);
+					AppendProbeValue(reply, rec.xyoffset_x);
+					AppendProbeValue(reply, rec.xyoffset_y);
+					for (const GSProbeTap::Vertex& v : rec.vertices)
+					{
+						AppendProbeValue(reply, v.x);
+						AppendProbeValue(reply, v.y);
+						AppendProbeValue(reply, v.z);
+						AppendProbeValue(reply, v.u);
+						AppendProbeValue(reply, v.v);
+						AppendProbeValue(reply, v.r);
+						AppendProbeValue(reply, v.g);
+						AppendProbeValue(reply, v.b);
+						AppendProbeValue(reply, v.a);
+					}
+					returned_prims++;
+				}
+				std::memcpy(reply.data() + header_pos + 22, &returned_prims, sizeof(u32));
+				std::memcpy(reply.data() + header_pos + 26, &dropped_prims, sizeof(u32));
+				std::memcpy(reply.data() + header_pos + 30, &head_evicted_prims, sizeof(u32));
+				return true;
+			}
+			case ProbeOpcode::CaptureGSFrame:
+			{
+				if (args.size() != 5)
+					return false;
+				const u16 req_w = ReadProbeValue<u16>(args, 0);
+				const u16 req_h = ReadProbeValue<u16>(args, 2);
+				const u8 flags = args[4];
+				const bool apply_aspect = (flags & 0x01) != 0;
+				const bool crop_borders = (flags & 0x02) != 0;
+
+				u32 out_w = 0;
+				u32 out_h = 0;
+				std::vector<u32> pixels;
+				if (!MTGS::SaveMemorySnapshot(req_w, req_h, apply_aspect, crop_borders, &out_w, &out_h, &pixels) ||
+					out_w == 0 || out_h == 0 || pixels.empty())
+					return false;
+
+				RGBA8Image img(out_w, out_h, std::move(pixels));
+				std::optional<std::vector<u8>> png = img.SaveToBuffer("frame.png");
+				if (!png.has_value() || png->empty())
+					return false;
+				if (reply.size() + 8 + png->size() > MAX_IPC_RETURN_SIZE - 64)
+					return false;
+
+				AppendProbeValue<u16>(reply, static_cast<u16>(out_w));
+				AppendProbeValue<u16>(reply, static_cast<u16>(out_h));
+				AppendProbeValue<u32>(reply, static_cast<u32>(png->size()));
+				const size_t pos = reply.size();
+				reply.resize(pos + png->size());
+				std::memcpy(reply.data() + pos, png->data(), png->size());
+				return true;
+			}
 		}
 		return false;
 	}
@@ -828,7 +1020,8 @@ namespace PINEServer
 			return {static_cast<int>(size), std::move(reply)};
 		}
 
-		if (command.size() > 32 || !VMManager::HasValidVM())
+		const size_t max_cmd_size = (op == ProbeOpcode::SetPadSchedule) ? 1024 : 32;
+		if (command.size() > max_cmd_size || !VMManager::HasValidVM())
 			return {5, MakeFailIPC(s_ret_buffer)};
 
 		struct Request
@@ -852,7 +1045,8 @@ namespace PINEServer
 
 		// The emulation thread may be stopping PINE and waiting to join this thread.
 		std::unique_lock lock(request->mutex);
-		if (!request->completed.wait_for(lock, std::chrono::milliseconds(250), [&request] { return request->done; }))
+		const auto wait_ms = (op == ProbeOpcode::CaptureGSFrame) ? std::chrono::milliseconds(1000) : std::chrono::milliseconds(500);
+		if (!request->completed.wait_for(lock, wait_ms, [&request] { return request->done; }))
 		{
 			request->cancelled = true;
 			return {5, MakeFailIPC(s_ret_buffer)};
@@ -880,6 +1074,7 @@ void PINEServer::MainLoop()
 		if (used_probe)
 		{
 			ProbeOverlayUI::Clear();
+			GSProbeTap::SetConfig(false, 0x7F, 0, 1024);
 			Host::RunOnCPUThread([] {
 				SPU2::ResetProbe();
 				Pad::ResetAllProbePadOverrides();
@@ -936,7 +1131,7 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::WriteEECode32))
+				command.front() <= static_cast<u8>(ProbeOpcode::CaptureGSFrame))
 			{
 				const auto op = static_cast<ProbeOpcode>(command.front());
 				used_probe = used_probe || VMManager::HasValidVM() ||

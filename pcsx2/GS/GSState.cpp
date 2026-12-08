@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "GS/GSState.h"
+#include "GS/GSProbeTap.h"
 #include "GS/GSDump.h"
 #include "GS/GSGL.h"
 #include "GS/GSPerfMon.h"
@@ -2656,7 +2657,11 @@ void GSState::FlushPrim()
 		}
 
 		if (!skip_draw)
+		{
+			if (GSProbeTap::IsEnabled())
+				GSProbeTap::RecordFlush(*this, vtx_buff.buff, idx_buff.buff, idx_buff.tail);
 			Draw();
+		}
 
 		g_perfmon.Put(GSPerfMon::Draw, 1);
 		g_perfmon.Put(GSPerfMon::Prim, idx_buff.tail / GSUtil::GetVertexCount(PRIM->PRIM));

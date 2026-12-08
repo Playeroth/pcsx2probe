@@ -10,22 +10,35 @@
 #include "Counters.h"
 #include "Input/InputManager.h"
 #include "Host.h"
+#include "vtlb.h"
 
 #include "IconsPromptFont.h"
 
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <vector>
 
 namespace
 {
 	constexpr size_t PROBE_PAD_MAX_SLOTS = 8;
 	constexpr size_t PROBE_PAD_MAX_EVENTS = 1024;
+	constexpr size_t PROBE_PAD_MAX_SCHEDULE_SEGMENTS = 64;
 
 	struct ProbePadSlotState
 	{
+		struct ScheduledSegmentEntry
+		{
+			u32 end_tick = 0;
+			u16 buttons_le = 0xffffu;
+			u8 rx = 0x7fu;
+			u8 ry = 0x7fu;
+			u8 lx = 0x7fu;
+			u8 ly = 0x7fu;
+		};
+
 		u64 completed_polls = 0;
-		u8 mode = 0; // 0 = off, 1 = immediate hold, 2 = scheduled [start_poll, end_poll)
+		u8 mode = 0; // 0 = off, 1 = immediate hold, 2 = scheduled [start_poll, end_poll), 3 = EE tick-counter schedule
 		u16 buttons_le = 0xffffu;
 		u8 rx = 0x7fu;
 		u8 ry = 0x7fu;
@@ -34,6 +47,13 @@ namespace
 		u64 start_poll = 0;
 		u64 end_poll = 0;
 		u32 run_id = 0;
+
+		bool schedule_active = false;
+		u32 schedule_tick_addr = 0;
+		u32 schedule_anchor_tick = 0;
+		u32 schedule_tick_index = 0;
+		u32 schedule_total_ticks = 0;
+		std::vector<ScheduledSegmentEntry> schedule_segments;
 
 		// Latched state for the currently executing POLL (0x42) transaction (chosen at byte 3, reused through byte 20).
 		bool poll_in_progress = false;
@@ -73,6 +93,16 @@ namespace
 	static inline u16 Ds2ToButtonsLe(u32 buttons_ds2)
 	{
 		return static_cast<u16>(((buttons_ds2 >> 8) & 0xffu) | ((buttons_ds2 & 0xffu) << 8));
+	}
+
+	static void ClearProbePadSchedule(ProbePadSlotState& slot)
+	{
+		slot.schedule_active = false;
+		slot.schedule_tick_addr = 0;
+		slot.schedule_anchor_tick = 0;
+		slot.schedule_tick_index = 0;
+		slot.schedule_total_ticks = 0;
+		slot.schedule_segments.clear();
 	}
 
 	static void FinishProbePoll(ProbePadSlotState& slot)
@@ -123,6 +153,9 @@ namespace
 		if (slot.latched_state == 2)
 		{
 			slot.mode = 0;
+			slot.schedule_active = false;
+			slot.schedule_tick_addr = 0;
+			slot.schedule_segments.clear();
 		}
 	}
 } // namespace
@@ -136,6 +169,7 @@ bool Pad::SetProbePadOverride(u8 unifiedSlot, u8 mode, u16 buttons_active_low, u
 		return false;
 
 	auto& slot = s_probe_pad_slots[unifiedSlot];
+	ClearProbePadSchedule(slot);
 	const u64 anchor = slot.completed_polls;
 	slot.mode = mode;
 	slot.buttons_le = buttons_active_low;
@@ -183,6 +217,7 @@ void Pad::ResetProbePadOverride(u8 unifiedSlot)
 		return;
 	auto& slot = s_probe_pad_slots[unifiedSlot];
 	slot.mode = 0;
+	ClearProbePadSchedule(slot);
 	slot.buttons_le = 0xffffu;
 	slot.rx = 0x7fu;
 	slot.ry = 0x7fu;
@@ -193,6 +228,101 @@ void Pad::ResetProbePadOverride(u8 unifiedSlot)
 	slot.run_id = 0;
 	slot.poll_in_progress = false;
 	slot.latched_use_probe = false;
+}
+
+bool Pad::SetProbePadSchedule(u8 unifiedSlot, u8 mode, u32 tick_ee_addr, u32 run_id,
+	std::span<const ProbePadScheduleSegment> segments, ProbePadTickScheduleResult& out_result)
+{
+	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS || mode > 1 || segments.size() > PROBE_PAD_MAX_SCHEDULE_SEGMENTS)
+		return false;
+
+	auto& slot = s_probe_pad_slots[unifiedSlot];
+	if (mode == 0 || segments.empty())
+	{
+		ClearProbePadSchedule(slot);
+		if (slot.mode == 3)
+			slot.mode = 0;
+		out_result.active = 0;
+		out_result.anchor_tick = 0;
+		out_result.tick_index = 0;
+		out_result.total_ticks = 0;
+		out_result.run_id = slot.run_id;
+		out_result.vsync_count = static_cast<u32>(g_FrameCount);
+		return true;
+	}
+
+	if ((tick_ee_addr & 3u) != 0)
+		return false;
+
+	bool ok = false;
+	const u32 anchor = vtlb_ramRead<mem32_t>(tick_ee_addr, &ok);
+	if (!ok)
+		return false;
+
+	std::vector<ProbePadSlotState::ScheduledSegmentEntry> entries;
+	entries.reserve(segments.size());
+	u32 total = 0;
+	for (const auto& seg : segments)
+	{
+		if (seg.ticks == 0 || total > 0xffffffffu - seg.ticks)
+			return false;
+		total += seg.ticks;
+		entries.push_back(ProbePadSlotState::ScheduledSegmentEntry{
+			total,
+			seg.buttons_active_low,
+			seg.rx,
+			seg.ry,
+			seg.lx,
+			seg.ly,
+		});
+	}
+
+	slot.mode = 3;
+	slot.run_id = run_id;
+	slot.schedule_active = true;
+	slot.schedule_tick_addr = tick_ee_addr;
+	slot.schedule_anchor_tick = anchor;
+	slot.schedule_tick_index = 0;
+	slot.schedule_total_ticks = total;
+	slot.schedule_segments = std::move(entries);
+
+	out_result.active = 1;
+	out_result.anchor_tick = anchor;
+	out_result.tick_index = 0;
+	out_result.total_ticks = total;
+	out_result.run_id = run_id;
+	out_result.vsync_count = static_cast<u32>(g_FrameCount);
+	return true;
+}
+
+bool Pad::ReadProbePadScheduleStatus(u8 unifiedSlot, ProbePadTickScheduleResult& out_result)
+{
+	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS)
+		return false;
+
+	const auto& slot = s_probe_pad_slots[unifiedSlot];
+	if (slot.mode == 3 && slot.schedule_active)
+	{
+		bool ok = false;
+		const u32 cur = vtlb_ramRead<mem32_t>(slot.schedule_tick_addr, &ok);
+		const u32 elapsed = ok ? (cur - slot.schedule_anchor_tick) : slot.schedule_total_ticks;
+		const bool still_active = elapsed < slot.schedule_total_ticks;
+		out_result.active = still_active ? 1 : 0;
+		out_result.anchor_tick = slot.schedule_anchor_tick;
+		out_result.tick_index = still_active ? elapsed : slot.schedule_total_ticks;
+		out_result.total_ticks = slot.schedule_total_ticks;
+		out_result.run_id = slot.run_id;
+		out_result.vsync_count = static_cast<u32>(g_FrameCount);
+		return true;
+	}
+
+	out_result.active = 0;
+	out_result.anchor_tick = slot.schedule_anchor_tick;
+	out_result.tick_index = slot.schedule_tick_index;
+	out_result.total_ticks = slot.schedule_total_ticks;
+	out_result.run_id = slot.run_id;
+	out_result.vsync_count = static_cast<u32>(g_FrameCount);
+	return true;
 }
 
 void Pad::ResetAllProbePadOverrides()
@@ -446,6 +576,44 @@ u8 PadDualshock2::Poll(u8 commandByte)
 			else
 			{
 				probe_slot->latched_state = 0;
+				probe_slot->latched_buttons_le = 0xffffu;
+				probe_slot->latched_buttons_ds2 = 0xffffffffu;
+				probe_slot->latched_rx = Pad::ANALOG_NEUTRAL_POSITION;
+				probe_slot->latched_ry = Pad::ANALOG_NEUTRAL_POSITION;
+				probe_slot->latched_lx = Pad::ANALOG_NEUTRAL_POSITION;
+				probe_slot->latched_ly = Pad::ANALOG_NEUTRAL_POSITION;
+			}
+		}
+		else if (probe_slot->mode == 3 && probe_slot->schedule_active)
+		{
+			bool ok = false;
+			const u32 cur_tick = vtlb_ramRead<mem32_t>(probe_slot->schedule_tick_addr, &ok);
+			const u32 elapsed = ok ? (cur_tick - probe_slot->schedule_anchor_tick) : probe_slot->schedule_total_ticks;
+			if (elapsed < probe_slot->schedule_total_ticks)
+			{
+				probe_slot->schedule_tick_index = elapsed;
+				const auto* active_seg = &probe_slot->schedule_segments.back();
+				for (const auto& seg : probe_slot->schedule_segments)
+				{
+					if (elapsed < seg.end_tick)
+					{
+						active_seg = &seg;
+						break;
+					}
+				}
+				probe_slot->latched_state = 1;
+				probe_slot->latched_buttons_le = active_seg->buttons_le;
+				probe_slot->latched_buttons_ds2 = ButtonsLeToDs2(active_seg->buttons_le);
+				probe_slot->latched_rx = active_seg->rx;
+				probe_slot->latched_ry = active_seg->ry;
+				probe_slot->latched_lx = active_seg->lx;
+				probe_slot->latched_ly = active_seg->ly;
+			}
+			else
+			{
+				probe_slot->schedule_tick_index = probe_slot->schedule_total_ticks;
+				probe_slot->schedule_active = false;
+				probe_slot->latched_state = 2;
 				probe_slot->latched_buttons_le = 0xffffu;
 				probe_slot->latched_buttons_ds2 = 0xffffffffu;
 				probe_slot->latched_rx = Pad::ANALOG_NEUTRAL_POSITION;

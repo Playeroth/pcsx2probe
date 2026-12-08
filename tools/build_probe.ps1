@@ -4,6 +4,8 @@
 .EXAMPLE
     .\tools\build_probe.ps1
 .EXAMPLE
+    .\tools\build_probe.ps1 -Fast
+.EXAMPLE
     .\tools\build_probe.ps1 -Config Debug -DeployDir "build\probe-runtime-pad-override"
 #>
 [CmdletBinding()]
@@ -11,7 +13,8 @@ param(
     [string]$BuildDir = "build-msvc",
     [string]$Config = "Release",
     [string]$DeployDir = "build\probe-runtime-pad-override",
-    [string]$DeployName = "pcsx2-qtx64.exe"
+    [string]$DeployName = "pcsx2-qtx64.exe",
+    [switch]$Fast
 )
 
 Set-StrictMode -Version Latest
@@ -27,7 +30,11 @@ if (-not (Test-Path -LiteralPath (Join-Path $BuildPath "CMakeCache.txt"))) {
     throw "CMake build directory not configured: $BuildPath"
 }
 
-& cmake --build $BuildPath --config $Config --target pcsx2-qt -- /m
+if ($Fast -and (Test-Path -LiteralPath (Join-Path $BuildPath "pcsx2\pcsx2.vcxproj")) -and (Test-Path -LiteralPath (Join-Path $BuildPath "pcsx2-qt\pcsx2-qt.vcxproj"))) {
+    & cmake --build $BuildPath --config $Config --target pcsx2 pcsx2-qt -- /m /p:BuildProjectReferences=false
+} else {
+    & cmake --build $BuildPath --config $Config --target pcsx2-qt -- /m
+}
 if ($LASTEXITCODE -ne 0) {
     throw "cmake --build failed with exit code $LASTEXITCODE"
 }

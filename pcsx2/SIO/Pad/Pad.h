@@ -8,6 +8,7 @@
 #include "SIO/Pad/PadTypes.h"
 
 #include <memory>
+#include <span>
 
 class PadBase;
 
@@ -108,8 +109,31 @@ namespace Pad
 		std::vector<ProbePadEvent> events;
 	};
 
+	struct ProbePadScheduleSegment
+	{
+		u32 ticks;
+		u16 buttons_active_low;
+		u8 rx;
+		u8 ry;
+		u8 lx;
+		u8 ly;
+	};
+
+	struct ProbePadTickScheduleResult
+	{
+		u8 active;
+		u32 anchor_tick;
+		u32 tick_index;
+		u32 total_ticks;
+		u32 run_id;
+		u32 vsync_count;
+	};
+
 	bool SetProbePadOverride(u8 unifiedSlot, u8 mode, u16 buttons_active_low, u8 rx, u8 ry, u8 lx, u8 ly,
 		u32 start_offset, u32 duration_polls, u32 run_id, ProbePadScheduleResult& out_result);
+	bool SetProbePadSchedule(u8 unifiedSlot, u8 mode, u32 tick_ee_addr, u32 run_id,
+		std::span<const ProbePadScheduleSegment> segments, ProbePadTickScheduleResult& out_result);
+	bool ReadProbePadScheduleStatus(u8 unifiedSlot, ProbePadTickScheduleResult& out_result);
 	bool ReadProbePadEvents(u8 unifiedSlot, ProbePadEventsResult& out_result);
 	void ResetProbePadOverride(u8 unifiedSlot);
 	void ResetAllProbePadOverrides();
