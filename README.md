@@ -42,6 +42,9 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 | `0x98` | `SetPaused` | Pause (`0x01`) or resume (`0x00`) the active VM on the CPU thread; replies `[u8 paused_now, u8 changed]`. |
 | `0x99` | `GetProbeCapabilities` | Query probe protocol version, implemented opcode range/bitmask, feature flags, and monotonic `session_epoch` (callable without a running VM). |
 | `0x9A` | `ReadEmulationClock` | Atomically snapshot `(session_epoch, vm_state, ee_cycles, spu2_ticks, vsync_frame, pad_poll_seq, spu2_sample_rate)` on the CPU thread. |
+| `0x9B` | `SetMemoryWatch` | Arm, update, or remove a boundary-sampled EE/IOP memory watch slot (`0..31`) with optional pre-trigger freeze mode. |
+| `0x9C` | `ReadWatchEvents` | Drain or peek timestamped memory-watch events (with exact `[prev_tick -> cur_tick]` boundary intervals) and ring integrity counters. |
+| `0x9D` | `ResetMemoryWatches` | Clear ring/counters (`mode=0`) or disarm all watches and clear ring/counters (`mode=1`). |
 
 ### Remote Probe Window Protocol (`0x8E` / `0x8F`)
 
@@ -53,7 +56,10 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 - **`0x90` EE code write:** `[u32 addr (4-byte aligned), u32 value]` — writes EE RAM on the CPU thread and calls `Cpu->Clear(addr, 1)`.
 - **`0x98` Pause control:** `[u8 want_paused]` (`0` = resume, non-zero = pause) → `[u8 paused_now, u8 changed]`.
 - **`0x99` Probe capabilities:** `[]` → `[u32 protocol_version, u8 min_opcode, u8 max_opcode, u16 reserved, u64 opcode_mask, u64 feature_flags, u64 session_epoch]` (32 bytes LE).
-- **`0x9A` Emulation clock:** `[]` → `[u64 session_epoch, u8 vm_state, u8 flags, u16 reserved, u64 ee_cycles, u32 spu2_ticks, u32 vsync_frame, u32 pad_poll_seq, u32 spu2_sample_rate]` (36 bytes LE).
+- **`0x9A` Emulation clock:** `[]` → `[u64 session_epoch, u8 vm_state, u8 flags, u16 reserved, u64 ee_cycles, u32 spu2_ticks, u32 vsync_frame, u32 pad_poll_seq (mod 2^32), u32 spu2_sample_rate]` (36 bytes LE).
+- **`0x9B` Memory watch:** `[u8 slot_id (0..31), u8 action (0/1), u8 domain (0=EE,1=IOP), u8 width (1/2/4), u32 address, u32 condition (0..4), u32 compare_value, u32 compare_mask, u16 post_trigger_events (<4096), u8 sample_mask, u8 flags]` (24 bytes LE) → `[u8 slot_id, u8 active_count, u16 reserved, u32 initial_value, u32 ring_capacity]` (12 bytes LE).
+- **`0x9C` Read watch events:** `[u16 max_events (<=1024), u8 flags (bit0=PEEK, bit1=UNFREEZE, 0x03 invalid), u8 reserved=0]` (4 bytes LE) → 36-byte header + N × 56-byte `[session_epoch, prev_ee_cycles, ee_cycles, prev_spu2_ticks, spu2_ticks, prev_vsync_frame, vsync_frame, pad_poll_seq, watch_id, sample_point, event_flags, old_val, new_val]` records.
+- **`0x9D` Reset memory watches:** `[u8 mode (0=clear ring/re-seed, 1=disarm all+clear)]` → `[u8 active_watches, u8 ring_state, u16 reserved]` (4 bytes LE).
 
 ## Building & Deploying (`build-msvc`)
 

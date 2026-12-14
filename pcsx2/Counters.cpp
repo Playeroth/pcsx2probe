@@ -13,6 +13,7 @@
 #include "GS/GS.h"
 #include "MTGS.h"
 #include "PerformanceMetrics.h"
+#include "PINE.h"
 #include "Patch.h"
 #include "ps2/HwInternal.h"
 #include "SIO/Sio.h"
@@ -577,6 +578,7 @@ static __fi void VSyncEnd(u64 sCycle)
 	}
 
 	g_FrameCount++;
+	PINEServer::PollProbeWatches(1);
 	if (!GSSMODE1reg.SINT)
 	{
 		hwIntcIrq(INTC_VBLANK_E); // HW Irq

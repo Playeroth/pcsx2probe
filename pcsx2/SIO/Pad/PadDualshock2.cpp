@@ -10,6 +10,7 @@
 #include "Counters.h"
 #include "Input/InputManager.h"
 #include "Host.h"
+#include "PINE.h"
 #include "vtlb.h"
 
 #include "IconsPromptFont.h"
@@ -111,6 +112,8 @@ namespace
 			return;
 		slot.poll_in_progress = false;
 		slot.completed_polls++;
+		if (&slot == &s_probe_pad_slots[0])
+			PINEServer::PollProbeWatches(2);
 
 		const bool changed = !slot.has_last_logged ||
 			slot.latched_buttons_le != slot.last_logged_buttons_le ||

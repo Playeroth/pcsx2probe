@@ -45,6 +45,9 @@ namespace PINEServer
 		SetPaused = 0x98,
 		GetProbeCapabilities = 0x99,
 		ReadEmulationClock = 0x9a,
+		SetMemoryWatch = 0x9b,
+		ReadWatchEvents = 0x9c,
+		ResetMemoryWatches = 0x9d,
 	};
 
 	enum ProbeFeatureFlag : u64
@@ -55,10 +58,14 @@ namespace PINEServer
 		CAP_OVERLAY_CONTROLS = 1ULL << 3,
 		CAP_SET_PAUSED = 1ULL << 4,
 		CAP_COMMON_CLOCK = 1ULL << 5,
+		CAP_MEMORY_WATCH = 1ULL << 6,
 	};
 
 	u64 BumpSessionEpoch();
 	u64 GetSessionEpoch();
+	void PollProbeWatches(u8 sample_point);
+	void NotifyProbeWatchDiscontinuity();
+	void ResetProbeWatches(bool disarm_all);
 
 	bool IsInitialized();
 	int GetSlot();

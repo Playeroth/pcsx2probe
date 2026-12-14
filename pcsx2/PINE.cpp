@@ -5,6 +5,7 @@
 #include "Common.h"
 #include "Counters.h"
 #include "IopMem.h"
+#include "Memory.h"
 #include "Host.h"
 #include "ImGui/ImGuiOverlays.h"
 #include "Elfheader.h"
@@ -128,6 +129,141 @@ namespace PINEServer
 
 	// Monotonic counter incremented on VM boot, reset, savestate load, and shutdown.
 	static std::atomic<u64> s_session_epoch{0};
+
+	static constexpr u32 kMaxWatchSlots = 32;
+	static constexpr u32 kWatchRingCapacity = 4096;
+	static constexpr u16 kMaxReadWatchEvents = 1024;
+	static constexpr u8 kWatchFlagTrigger = 0x01;
+	static constexpr u8 kWatchReadPeek = 0x01;
+	static constexpr u8 kWatchReadUnfreeze = 0x02;
+	static constexpr u16 kWatchEventTriggered = 0x01;
+	static constexpr u16 kWatchEventDomainIOP = 0x02;
+
+	struct ProbeWatchSlot
+	{
+		bool active = false;
+		u8 domain = 0; // 0 = EE RAM, 1 = IOP RAM
+		u8 width = 4;
+		u8 sample_mask = 1; // bit 0 = VSyncEnd, bit 1 = Pad0 poll
+		u8 flags = 0; // bit 0 = FLAG_TRIGGER
+		u32 offset = 0;
+		u32 condition = 0; // 0=ANY_CHANGE, 1=EQUALS, 2=NOT_EQUALS, 3=MASK_SET, 4=MASK_CLEAR
+		u32 eff_mask = 0xFFFFFFFFu;
+		u32 masked_cmp = 0;
+		u16 post_trigger_events = 0;
+		u32 last_val = 0;
+		bool last_matched = false;
+		u64 last_ee_cycles = 0;
+		u32 last_spu2_ticks = 0;
+		u32 last_vsync_frame = 0;
+	};
+
+	struct ProbeWatchEvent
+	{
+		u64 session_epoch = 0;
+		u64 prev_ee_cycles = 0;
+		u64 ee_cycles = 0;
+		u32 prev_spu2_ticks = 0;
+		u32 spu2_ticks = 0;
+		u32 prev_vsync_frame = 0;
+		u32 vsync_frame = 0;
+		u32 pad_poll_seq = 0;
+		u8 watch_id = 0;
+		u8 sample_point = 0;
+		u16 event_flags = 0;
+		u32 old_val = 0;
+		u32 new_val = 0;
+	};
+
+	struct ProbeWatchState
+	{
+		std::array<ProbeWatchSlot, kMaxWatchSlots> slots{};
+		std::array<ProbeWatchEvent, kWatchRingCapacity> ring{};
+		u8 active_count = 0;
+		u8 ring_state = 0; // 0 = Active, 1 = TriggeredCollectingPost, 2 = Frozen
+		u16 post_remaining = 0;
+		u32 head = 0;
+		u32 count = 0;
+		u32 total_hits = 0;
+		u32 overwritten_events = 0;
+		u32 dropped_events = 0;
+		u32 discontinuities = 0;
+	};
+
+	static std::atomic_bool s_watch_active{false};
+	static std::mutex s_watch_mutex;
+	static ProbeWatchState s_watch_state;
+
+	static bool ValidateWatchAddress(u8 domain, u32 address, u8 width, u32& out_offset)
+	{
+		if (width != 1 && width != 2 && width != 4)
+			return false;
+		if (address >= 0x20000000u && (address < 0x80000000u || address >= 0xC0000000u))
+			return false;
+		const u32 offset = address & 0x1FFFFFFFu;
+		if ((offset & (width - 1)) != 0)
+			return false;
+		if (domain == 0)
+		{
+			const u32 ee_limit = std::min<u32>(0x02000000u, Ps2MemSize::ExposedRam);
+			if (offset > ee_limit || width > ee_limit - offset)
+				return false;
+		}
+		else if (domain == 1)
+		{
+			if (offset > Ps2MemSize::ExposedIopRam || width > Ps2MemSize::ExposedIopRam - offset)
+				return false;
+		}
+		else
+		{
+			return false;
+		}
+		out_offset = offset;
+		return true;
+	}
+
+	static bool ReadWatchMemory(u8 domain, u32 offset, u8 width, u32& out_val)
+	{
+		out_val = 0;
+		if (domain == 0)
+		{
+			if (!eeMem)
+				return false;
+			std::memcpy(&out_val, eeMem->Main + offset, width);
+			return true;
+		}
+		if (domain == 1)
+		{
+			if (width == 1)
+				out_val = iopMemRead8(offset);
+			else if (width == 2)
+				out_val = iopMemRead16(offset);
+			else if (width == 4)
+				out_val = iopMemRead32(offset);
+			else
+				return false;
+			return true;
+		}
+		return false;
+	}
+
+	static bool EvalWatchCondition(u32 condition, u32 val, u32 eff_mask, u32 masked_cmp)
+	{
+		const u32 masked_val = val & eff_mask;
+		switch (condition)
+		{
+			case 1: // EQUALS
+				return masked_val == masked_cmp;
+			case 2: // NOT_EQUALS
+				return masked_val != masked_cmp;
+			case 3: // MASK_SET
+				return (masked_val & masked_cmp) == masked_cmp;
+			case 4: // MASK_CLEAR
+				return (masked_val & masked_cmp) == 0;
+			default:
+				return false;
+		}
+	}
 
 	/**
 	 * Maximum memory used by an IPC message request.
@@ -393,6 +529,163 @@ u64 PINEServer::BumpSessionEpoch()
 u64 PINEServer::GetSessionEpoch()
 {
 	return s_session_epoch.load(std::memory_order_acquire);
+}
+
+void PINEServer::PollProbeWatches(u8 sample_point)
+{
+	if (!s_watch_active.load(std::memory_order_acquire))
+		return;
+
+	const std::lock_guard lock(s_watch_mutex);
+	if (s_watch_state.active_count == 0)
+		return;
+
+	const u64 cur_epoch = GetSessionEpoch();
+	const u64 cur_ee = cpuRegs.cycle;
+	const u32 cur_spu2 = Cycles;
+	const u32 cur_vsync = static_cast<u32>(g_FrameCount);
+	const u32 cur_pad = static_cast<u32>(Pad::GetProbePadCompletedPolls(0));
+
+	for (u32 i = 0; i < kMaxWatchSlots; ++i)
+	{
+		ProbeWatchSlot& slot = s_watch_state.slots[i];
+		if (!slot.active || (slot.sample_mask & sample_point) == 0)
+			continue;
+
+		u32 cur_val = 0;
+		if (!ReadWatchMemory(slot.domain, slot.offset, slot.width, cur_val))
+			continue;
+
+		bool cur_matched = false;
+		bool fired = false;
+		if (slot.condition == 0)
+		{
+			fired = ((cur_val & slot.eff_mask) != (slot.last_val & slot.eff_mask));
+		}
+		else
+		{
+			cur_matched = EvalWatchCondition(slot.condition, cur_val, slot.eff_mask, slot.masked_cmp);
+			fired = (!slot.last_matched && cur_matched);
+		}
+
+		if (fired)
+		{
+			++s_watch_state.total_hits;
+			if (s_watch_state.ring_state == 2)
+			{
+				++s_watch_state.dropped_events;
+			}
+			else
+			{
+				ProbeWatchEvent ev;
+				ev.session_epoch = cur_epoch;
+				ev.prev_ee_cycles = slot.last_ee_cycles;
+				ev.ee_cycles = cur_ee;
+				ev.prev_spu2_ticks = slot.last_spu2_ticks;
+				ev.spu2_ticks = cur_spu2;
+				ev.prev_vsync_frame = slot.last_vsync_frame;
+				ev.vsync_frame = cur_vsync;
+				ev.pad_poll_seq = cur_pad;
+				ev.watch_id = static_cast<u8>(i);
+				ev.sample_point = sample_point;
+				ev.event_flags = (slot.domain == 1) ? kWatchEventDomainIOP : 0;
+				ev.old_val = slot.last_val;
+				ev.new_val = cur_val;
+
+				if (s_watch_state.ring_state == 0 && (slot.flags & kWatchFlagTrigger) != 0)
+				{
+					ev.event_flags |= kWatchEventTriggered;
+					if (slot.post_trigger_events == 0)
+					{
+						s_watch_state.ring_state = 2;
+						s_watch_state.post_remaining = 0;
+					}
+					else
+					{
+						s_watch_state.ring_state = 1;
+						s_watch_state.post_remaining = slot.post_trigger_events;
+					}
+				}
+				else if (s_watch_state.ring_state == 1)
+				{
+					if (s_watch_state.post_remaining > 0)
+						--s_watch_state.post_remaining;
+					if (s_watch_state.post_remaining == 0)
+						s_watch_state.ring_state = 2;
+				}
+
+				const u32 write_idx = (s_watch_state.head + s_watch_state.count) % kWatchRingCapacity;
+				s_watch_state.ring[write_idx] = ev;
+				if (s_watch_state.count == kWatchRingCapacity)
+				{
+					s_watch_state.head = (s_watch_state.head + 1) % kWatchRingCapacity;
+					++s_watch_state.overwritten_events;
+				}
+				else
+				{
+					++s_watch_state.count;
+				}
+			}
+		}
+
+		slot.last_val = cur_val;
+		slot.last_matched = cur_matched;
+		slot.last_ee_cycles = cur_ee;
+		slot.last_spu2_ticks = cur_spu2;
+		slot.last_vsync_frame = cur_vsync;
+	}
+}
+
+void PINEServer::NotifyProbeWatchDiscontinuity()
+{
+	const std::lock_guard lock(s_watch_mutex);
+	for (ProbeWatchSlot& slot : s_watch_state.slots)
+		slot.active = false;
+	s_watch_state.active_count = 0;
+	s_watch_active.store(false, std::memory_order_release);
+	++s_watch_state.discontinuities;
+}
+
+void PINEServer::ResetProbeWatches(bool disarm_all)
+{
+	const std::lock_guard lock(s_watch_mutex);
+	s_watch_state.head = 0;
+	s_watch_state.count = 0;
+	s_watch_state.total_hits = 0;
+	s_watch_state.overwritten_events = 0;
+	s_watch_state.dropped_events = 0;
+	s_watch_state.discontinuities = 0;
+	s_watch_state.ring_state = 0;
+	s_watch_state.post_remaining = 0;
+	if (disarm_all)
+	{
+		for (ProbeWatchSlot& slot : s_watch_state.slots)
+			slot = {};
+		s_watch_state.active_count = 0;
+		s_watch_active.store(false, std::memory_order_release);
+	}
+	else if (VMManager::HasValidVM())
+	{
+		const u64 cur_ee = cpuRegs.cycle;
+		const u32 cur_spu2 = Cycles;
+		const u32 cur_vsync = static_cast<u32>(g_FrameCount);
+		for (ProbeWatchSlot& slot : s_watch_state.slots)
+		{
+			if (!slot.active)
+				continue;
+			u32 val = 0;
+			if (ReadWatchMemory(slot.domain, slot.offset, slot.width, val))
+			{
+				slot.last_val = val;
+				slot.last_matched = (slot.condition == 0)
+					? false
+					: EvalWatchCondition(slot.condition, val, slot.eff_mask, slot.masked_cmp);
+			}
+			slot.last_ee_cycles = cur_ee;
+			slot.last_spu2_ticks = cur_spu2;
+			slot.last_vsync_frame = cur_vsync;
+		}
+	}
 }
 
 std::vector<u8>& PINEServer::MakeOkIPC(std::vector<u8>& ret_buffer, uint32_t size = 5)
@@ -971,6 +1264,172 @@ namespace PINEServer
 				AppendProbeValue<u32>(reply, SPU2::GetConsoleSampleRate());
 				return true;
 			}
+			case ProbeOpcode::SetMemoryWatch:
+			{
+				if (args.size() != 24)
+					return false;
+				const u8 slot_id = args[0];
+				const u8 action = args[1];
+				if (slot_id >= kMaxWatchSlots || action > 1)
+					return false;
+
+				const std::lock_guard lock(s_watch_mutex);
+				ProbeWatchSlot& slot = s_watch_state.slots[slot_id];
+				if (action == 0)
+				{
+					if (slot.active)
+					{
+						slot.active = false;
+						if (s_watch_state.active_count > 0)
+							--s_watch_state.active_count;
+					}
+					s_watch_active.store(s_watch_state.active_count > 0, std::memory_order_release);
+					AppendProbeValue<u8>(reply, slot_id);
+					AppendProbeValue<u8>(reply, s_watch_state.active_count);
+					AppendProbeValue<u16>(reply, 0);
+					AppendProbeValue<u32>(reply, 0);
+					AppendProbeValue<u32>(reply, kWatchRingCapacity);
+					return true;
+				}
+
+				const u8 domain = args[2];
+				const u8 width = args[3];
+				const u32 address = ReadProbeValue<u32>(args, 4);
+				const u32 condition = ReadProbeValue<u32>(args, 8);
+				const u32 compare_value = ReadProbeValue<u32>(args, 12);
+				const u32 compare_mask = ReadProbeValue<u32>(args, 16);
+				const u16 post_trigger_events = ReadProbeValue<u16>(args, 20);
+				u8 sample_mask = args[22];
+				const u8 flags = args[23];
+
+				u32 offset = 0;
+				if (!ValidateWatchAddress(domain, address, width, offset))
+					return false;
+				if (condition > 4 || post_trigger_events >= kWatchRingCapacity)
+					return false;
+				if ((sample_mask & ~0x03u) != 0 || (flags & ~kWatchFlagTrigger) != 0)
+					return false;
+				if (sample_mask == 0)
+					sample_mask = 0x01;
+
+				const u32 width_mask = (width == 1) ? 0xFFu : (width == 2) ? 0xFFFFu : 0xFFFFFFFFu;
+				const u32 eff_mask = (compare_mask == 0) ? width_mask : (compare_mask & width_mask);
+				if (compare_mask != 0 && eff_mask == 0)
+					return false;
+				const u32 masked_cmp = compare_value & eff_mask;
+				if ((condition == 3 || condition == 4) && masked_cmp == 0)
+					return false;
+
+				u32 initial_val = 0;
+				if (!ReadWatchMemory(domain, offset, width, initial_val))
+					return false;
+
+				const bool was_active = slot.active;
+				slot.active = true;
+				slot.domain = domain;
+				slot.width = width;
+				slot.sample_mask = sample_mask;
+				slot.flags = flags;
+				slot.offset = offset;
+				slot.condition = condition;
+				slot.eff_mask = eff_mask;
+				slot.masked_cmp = masked_cmp;
+				slot.post_trigger_events = post_trigger_events;
+				slot.last_val = initial_val;
+				slot.last_matched = (condition == 0)
+					? false
+					: EvalWatchCondition(condition, initial_val, eff_mask, masked_cmp);
+				slot.last_ee_cycles = cpuRegs.cycle;
+				slot.last_spu2_ticks = Cycles;
+				slot.last_vsync_frame = static_cast<u32>(g_FrameCount);
+
+				if (!was_active)
+					++s_watch_state.active_count;
+				s_watch_active.store(true, std::memory_order_release);
+
+				AppendProbeValue<u8>(reply, slot_id);
+				AppendProbeValue<u8>(reply, s_watch_state.active_count);
+				AppendProbeValue<u16>(reply, 0);
+				AppendProbeValue<u32>(reply, initial_val);
+				AppendProbeValue<u32>(reply, kWatchRingCapacity);
+				return true;
+			}
+			case ProbeOpcode::ReadWatchEvents:
+			{
+				if (args.size() != 4)
+					return false;
+				const u16 max_events = ReadProbeValue<u16>(args, 0);
+				const u8 flags = args[2];
+				const u8 reserved = args[3];
+				if (max_events > kMaxReadWatchEvents || (flags & ~0x03u) != 0 || flags == 0x03u || reserved != 0)
+					return false;
+
+				const bool peek = (flags & kWatchReadPeek) != 0;
+				const bool unfreeze = (flags & kWatchReadUnfreeze) != 0;
+
+				const std::lock_guard lock(s_watch_mutex);
+				const u32 to_return = std::min<u32>(s_watch_state.count, max_events);
+				const u32 remaining = peek ? s_watch_state.count : (s_watch_state.count - to_return);
+
+				std::vector<ProbeWatchEvent> out_events;
+				out_events.reserve(to_return);
+				for (u32 i = 0; i < to_return; ++i)
+				{
+					const u32 idx = (s_watch_state.head + i) % kWatchRingCapacity;
+					out_events.push_back(s_watch_state.ring[idx]);
+				}
+				if (!peek && to_return > 0)
+				{
+					s_watch_state.head = (s_watch_state.head + to_return) % kWatchRingCapacity;
+					s_watch_state.count -= to_return;
+				}
+				if (unfreeze && s_watch_state.ring_state == 2 && s_watch_state.count == 0)
+				{
+					s_watch_state.ring_state = 0;
+					s_watch_state.post_remaining = 0;
+				}
+
+				AppendProbeValue<u64>(reply, GetSessionEpoch());
+				AppendProbeValue<u32>(reply, to_return);
+				AppendProbeValue<u32>(reply, remaining);
+				AppendProbeValue<u32>(reply, s_watch_state.total_hits);
+				AppendProbeValue<u32>(reply, s_watch_state.overwritten_events);
+				AppendProbeValue<u32>(reply, s_watch_state.dropped_events);
+				AppendProbeValue<u32>(reply, s_watch_state.discontinuities);
+				AppendProbeValue<u8>(reply, s_watch_state.active_count);
+				AppendProbeValue<u8>(reply, s_watch_state.ring_state);
+				AppendProbeValue<u16>(reply, 0);
+
+				for (const ProbeWatchEvent& ev : out_events)
+				{
+					AppendProbeValue<u64>(reply, ev.session_epoch);
+					AppendProbeValue<u64>(reply, ev.prev_ee_cycles);
+					AppendProbeValue<u64>(reply, ev.ee_cycles);
+					AppendProbeValue<u32>(reply, ev.prev_spu2_ticks);
+					AppendProbeValue<u32>(reply, ev.spu2_ticks);
+					AppendProbeValue<u32>(reply, ev.prev_vsync_frame);
+					AppendProbeValue<u32>(reply, ev.vsync_frame);
+					AppendProbeValue<u32>(reply, ev.pad_poll_seq);
+					AppendProbeValue<u8>(reply, ev.watch_id);
+					AppendProbeValue<u8>(reply, ev.sample_point);
+					AppendProbeValue<u16>(reply, ev.event_flags);
+					AppendProbeValue<u32>(reply, ev.old_val);
+					AppendProbeValue<u32>(reply, ev.new_val);
+				}
+				return true;
+			}
+			case ProbeOpcode::ResetMemoryWatches:
+			{
+				if (args.size() != 1 || args[0] > 1)
+					return false;
+				const bool disarm_all = (args[0] == 1);
+				ResetProbeWatches(disarm_all);
+				const std::lock_guard lock(s_watch_mutex);
+				AppendProbeValue<u8>(reply, s_watch_state.active_count);
+				AppendProbeValue<u8>(reply, s_watch_state.ring_state);
+				AppendProbeValue<u16>(reply, 0);
+				return true;
+			}
 		}
 		return false;
 	}
@@ -1183,11 +1642,11 @@ namespace PINEServer
 			std::vector<u8> reply(5);
 			constexpr u32 kProtocolVersion = 1;
 			constexpr u8 kMinOpcode = static_cast<u8>(ProbeOpcode::ReadIOP32);
-			constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ReadEmulationClock);
+			constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ResetMemoryWatches);
 			constexpr u64 kOpcodeMask = (1ULL << (kMaxOpcode - kMinOpcode + 1)) - 1ULL;
 			constexpr u64 kFeatureFlags =
 				CAP_SPU2_TAP | CAP_GS_TAP | CAP_PAD_SCHEDULE |
-				CAP_OVERLAY_CONTROLS | CAP_SET_PAUSED | CAP_COMMON_CLOCK;
+				CAP_OVERLAY_CONTROLS | CAP_SET_PAUSED | CAP_COMMON_CLOCK | CAP_MEMORY_WATCH;
 			AppendProbeValue<u32>(reply, kProtocolVersion);
 			AppendProbeValue<u8>(reply, kMinOpcode);
 			AppendProbeValue<u8>(reply, kMaxOpcode);
@@ -1265,6 +1724,7 @@ void PINEServer::MainLoop()
 		{
 			ProbeOverlayUI::Clear();
 			GSProbeTap::SetConfig(false, 0x7F, 0, 1024);
+			ResetProbeWatches(true);
 			Host::RunOnCPUThread([] {
 				SPU2::ResetProbe();
 				Pad::ResetAllProbePadOverrides();
@@ -1321,7 +1781,7 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::ReadEmulationClock))
+				command.front() <= static_cast<u8>(ProbeOpcode::ResetMemoryWatches))
 			{
 				const auto op = static_cast<ProbeOpcode>(command.front());
 				if (op != ProbeOpcode::GetProbeCapabilities && op != ProbeOpcode::ReadEmulationClock)

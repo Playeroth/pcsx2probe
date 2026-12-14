@@ -1696,6 +1696,7 @@ void VMManager::Shutdown(bool save_resume_state)
 	// but just in case, so any of the stuff we call here knows we don't have a valid VM.
 	s_state.store(VMState::Stopping, std::memory_order_release);
 	PINEServer::BumpSessionEpoch();
+	PINEServer::ResetProbeWatches(true);
 
 	SetTimerResolutionIncreased(false);
 
@@ -1854,6 +1855,7 @@ void VMManager::Reset()
 
 	ResetFrameLimiter();
 	PINEServer::BumpSessionEpoch();
+	PINEServer::NotifyProbeWatchDiscontinuity();
 
 	// If we were paused, state won't be resetting, so don't flip back to running.
 	if (s_state.load(std::memory_order_acquire) == VMState::Resetting)
@@ -1952,6 +1954,7 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 		return false;
 
 	PINEServer::BumpSessionEpoch();
+	PINEServer::NotifyProbeWatchDiscontinuity();
 	Host::OnSaveStateLoaded(filename, true);
 	if (g_InputRecording.isActive())
 	{
