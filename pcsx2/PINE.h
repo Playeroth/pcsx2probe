@@ -42,6 +42,7 @@ namespace PINEServer
 		CaptureGSFrame = 0x95,
 		SetProbeOverlayControls = 0x96,
 		PollProbeOverlayControls = 0x97,
+		SetPaused = 0x98,
 	};
 	bool IsInitialized();
 	int GetSlot();

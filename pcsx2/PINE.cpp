@@ -912,6 +912,24 @@ namespace PINEServer
 				std::memcpy(reply.data() + pos, png->data(), png->size());
 				return true;
 			}
+			case ProbeOpcode::SetPaused:
+			{
+				if (args.size() != 1 || !VMManager::HasValidVM())
+					return false;
+				const bool want_paused = (args[0] != 0);
+				const VMState before = VMManager::GetState();
+				if (before != VMState::Running && before != VMState::Paused)
+					return false;
+				const bool was_paused = (before == VMState::Paused);
+				if (was_paused != want_paused)
+					VMManager::SetPaused(want_paused);
+				const VMState after = VMManager::GetState();
+				const u8 paused_now = (after == VMState::Paused) ? 1 : 0;
+				const u8 changed = (was_paused != (paused_now != 0)) ? 1 : 0;
+				AppendProbeValue<u8>(reply, paused_now);
+				AppendProbeValue<u8>(reply, changed);
+				return true;
+			}
 		}
 		return false;
 	}
@@ -1239,7 +1257,7 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::PollProbeOverlayControls))
+				command.front() <= static_cast<u8>(ProbeOpcode::SetPaused))
 			{
 				const auto op = static_cast<ProbeOpcode>(command.front());
 				used_probe = used_probe || VMManager::HasValidVM() ||
