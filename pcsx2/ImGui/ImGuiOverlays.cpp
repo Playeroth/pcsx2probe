@@ -1824,11 +1824,16 @@ namespace ProbeOverlayUI
 	namespace
 	{
 		std::mutex s_mutex;
+		u64 s_generation = 0;
 		bool s_visible = false;
 		std::string s_title = "Probe Overlay";
 		std::vector<Toggle> s_toggles;
+		std::vector<Button> s_buttons;
+		std::vector<TextInput> s_inputs;
 		std::vector<std::string> s_lines;
 		std::vector<std::pair<u8, u8>> s_pending_events;
+		std::vector<u8> s_pending_button_clicks;
+		std::vector<u8> s_pending_input_submits;
 		std::function<void()> s_state_changed_cb;
 
 		void NotifyStateChanged(const std::function<void()>& cb)
@@ -1874,6 +1879,47 @@ namespace ProbeOverlayUI
 		NotifyStateChanged(cb);
 	}
 
+	void SetControls(std::vector<Button> buttons, std::vector<TextInput> inputs)
+	{
+		std::function<void()> cb;
+		{
+			const std::lock_guard lock(s_mutex);
+			for (TextInput& inp : inputs)
+			{
+				bool preserved = false;
+				for (const TextInput& existing : s_inputs)
+				{
+					if (existing.id == inp.id)
+					{
+						if (existing.revision == inp.revision)
+						{
+							inp.value = existing.value;
+							preserved = true;
+						}
+						break;
+					}
+				}
+				if (!preserved)
+				{
+					std::erase(s_pending_input_submits, inp.id);
+				}
+			}
+			// Drop submits targeting inputs no longer present.
+			std::erase_if(s_pending_input_submits, [&inputs](u8 sub_id) {
+				for (const TextInput& inp : inputs)
+				{
+					if (inp.id == sub_id)
+						return false;
+				}
+				return true;
+			});
+			s_buttons = std::move(buttons);
+			s_inputs = std::move(inputs);
+			cb = s_state_changed_cb;
+		}
+		NotifyStateChanged(cb);
+	}
+
 	void PollEvents(bool& out_visible, std::vector<std::pair<u8, u8>>& out_events)
 	{
 		const std::lock_guard lock(s_mutex);
@@ -1882,12 +1928,28 @@ namespace ProbeOverlayUI
 		s_pending_events.clear();
 	}
 
+	void PollControlEvents(std::vector<u8>& out_clicks, std::vector<u8>& out_submits, std::vector<InputValue>& out_values)
+	{
+		const std::lock_guard lock(s_mutex);
+		out_clicks.swap(s_pending_button_clicks);
+		s_pending_button_clicks.clear();
+		out_submits.swap(s_pending_input_submits);
+		s_pending_input_submits.clear();
+		out_values.clear();
+		out_values.reserve(s_inputs.size());
+		for (const TextInput& inp : s_inputs)
+			out_values.push_back(InputValue{inp.id, inp.revision, inp.value});
+	}
+
 	void GetSnapshot(Snapshot& out_snapshot)
 	{
 		const std::lock_guard lock(s_mutex);
+		out_snapshot.generation = s_generation;
 		out_snapshot.visible = s_visible;
 		out_snapshot.title = s_title;
 		out_snapshot.toggles = s_toggles;
+		out_snapshot.buttons = s_buttons;
+		out_snapshot.inputs = s_inputs;
 		out_snapshot.lines = s_lines;
 	}
 
@@ -1900,6 +1962,41 @@ namespace ProbeOverlayUI
 				t.state = state;
 		}
 		s_pending_events.emplace_back(id, static_cast<u8>(state ? 1 : 0));
+	}
+
+	void RecordButtonEvent(u8 id)
+	{
+		const std::lock_guard lock(s_mutex);
+		if (s_pending_button_clicks.size() < 255)
+			s_pending_button_clicks.push_back(id);
+	}
+
+	void RecordInputChange(u8 id, u32 revision, std::string value)
+	{
+		const std::lock_guard lock(s_mutex);
+		for (TextInput& inp : s_inputs)
+		{
+			if (inp.id == id)
+			{
+				if (inp.revision == revision)
+					inp.value = std::move(value);
+				break;
+			}
+		}
+	}
+
+	void RecordInputSubmit(u8 id, u32 revision)
+	{
+		const std::lock_guard lock(s_mutex);
+		for (const TextInput& inp : s_inputs)
+		{
+			if (inp.id == id)
+			{
+				if (inp.revision == revision && s_pending_input_submits.size() < 255)
+					s_pending_input_submits.push_back(id);
+				break;
+			}
+		}
 	}
 
 	void SetStateChangedCallback(std::function<void()> callback)
@@ -1921,11 +2018,16 @@ namespace ProbeOverlayUI
 		std::function<void()> cb;
 		{
 			const std::lock_guard lock(s_mutex);
+			++s_generation;
 			s_visible = false;
 			s_title = "Probe Overlay";
 			s_toggles.clear();
+			s_buttons.clear();
+			s_inputs.clear();
 			s_lines.clear();
 			s_pending_events.clear();
+			s_pending_button_clicks.clear();
+			s_pending_input_submits.clear();
 			cb = s_state_changed_cb;
 		}
 		NotifyStateChanged(cb);
@@ -1933,6 +2035,8 @@ namespace ProbeOverlayUI
 
 	void Draw()
 	{
+		// No-GUI ImGui fallback renders read-only toggles and lines; interactive button/input controls
+		// are hosted by the detached Qt overlay window when s_state_changed_cb is registered.
 		bool visible = false;
 		std::string title;
 		std::vector<Toggle> toggles;

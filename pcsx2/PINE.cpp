@@ -916,6 +916,17 @@ namespace PINEServer
 		return false;
 	}
 
+	static std::string_view ClampUtf8Bytes(std::string_view text, size_t max_bytes)
+	{
+		if (text.size() <= max_bytes)
+			return text;
+		size_t end = max_bytes;
+		// Back up over any UTF-8 continuation bytes (10xxxxxx) so we never split a codepoint.
+		while (end > 0 && (static_cast<u8>(text[end]) & 0xC0) == 0x80)
+			--end;
+		return text.substr(0, end);
+	}
+
 	static bool ParseOverlayCommandDirect(std::span<const u8> command, std::vector<u8>& reply)
 	{
 		const auto op = static_cast<ProbeOpcode>(command.front());
@@ -1001,6 +1012,102 @@ namespace PINEServer
 			}
 			return true;
 		}
+		if (op == ProbeOpcode::SetProbeOverlayControls)
+		{
+			if (args.size() < 2 || command.size() > 8192)
+				return false;
+			size_t pos = 0;
+			const u8 button_count = args[pos++];
+			if (button_count > 16)
+				return false;
+			std::vector<ProbeOverlayUI::Button> buttons;
+			buttons.reserve(button_count);
+			for (u8 i = 0; i < button_count; ++i)
+			{
+				if (pos + 4 > args.size())
+					return false;
+				ProbeOverlayUI::Button b;
+				b.id = args[pos++];
+				b.enabled = (args[pos++] != 0);
+				b.row = args[pos++];
+				if (b.row > 7)
+					return false;
+				const u8 label_len = args[pos++];
+				if (pos + label_len > args.size())
+					return false;
+				b.label.assign(reinterpret_cast<const char*>(args.data() + pos), label_len);
+				pos += label_len;
+				buttons.push_back(std::move(b));
+			}
+
+			if (pos >= args.size())
+				return false;
+			const u8 input_count = args[pos++];
+			if (input_count > 8)
+				return false;
+			std::vector<ProbeOverlayUI::TextInput> inputs;
+			inputs.reserve(input_count);
+			for (u8 i = 0; i < input_count; ++i)
+			{
+				if (pos + 6 > args.size())
+					return false;
+				ProbeOverlayUI::TextInput inp;
+				inp.id = args[pos++];
+				std::memcpy(&inp.revision, args.data() + pos, sizeof(u32));
+				pos += 4;
+				const u8 label_len = args[pos++];
+				if (pos + label_len >= args.size())
+					return false;
+				inp.label.assign(reinterpret_cast<const char*>(args.data() + pos), label_len);
+				pos += label_len;
+				const u8 placeholder_len = args[pos++];
+				if (pos + placeholder_len >= args.size())
+					return false;
+				inp.placeholder.assign(reinterpret_cast<const char*>(args.data() + pos), placeholder_len);
+				pos += placeholder_len;
+				const u8 value_len = args[pos++];
+				if (pos + value_len > args.size())
+					return false;
+				inp.value.assign(reinterpret_cast<const char*>(args.data() + pos), value_len);
+				pos += value_len;
+				inputs.push_back(std::move(inp));
+			}
+			if (pos != args.size())
+				return false;
+
+			ProbeOverlayUI::SetControls(std::move(buttons), std::move(inputs));
+			return true;
+		}
+		if (op == ProbeOpcode::PollProbeOverlayControls)
+		{
+			if (!args.empty())
+				return false;
+			std::vector<u8> clicks;
+			std::vector<u8> submits;
+			std::vector<ProbeOverlayUI::InputValue> values;
+			ProbeOverlayUI::PollControlEvents(clicks, submits, values);
+			const u8 click_count = static_cast<u8>(std::min<size_t>(clicks.size(), 255));
+			AppendProbeValue<u8>(reply, click_count);
+			for (u8 i = 0; i < click_count; ++i)
+				AppendProbeValue<u8>(reply, clicks[i]);
+
+			const u8 submit_count = static_cast<u8>(std::min<size_t>(submits.size(), 255));
+			AppendProbeValue<u8>(reply, submit_count);
+			for (u8 i = 0; i < submit_count; ++i)
+				AppendProbeValue<u8>(reply, submits[i]);
+
+			const u8 value_count = static_cast<u8>(std::min<size_t>(values.size(), 255));
+			AppendProbeValue<u8>(reply, value_count);
+			for (u8 i = 0; i < value_count; ++i)
+			{
+				const std::string_view clamped = ClampUtf8Bytes(values[i].value, 255);
+				AppendProbeValue<u8>(reply, values[i].id);
+				AppendProbeValue<u32>(reply, values[i].revision);
+				AppendProbeValue<u8>(reply, static_cast<u8>(clamped.size()));
+				reply.insert(reply.end(), clamped.begin(), clamped.end());
+			}
+			return true;
+		}
 		return false;
 	}
 
@@ -1010,7 +1117,8 @@ namespace PINEServer
 			return {5, MakeFailIPC(s_ret_buffer)};
 
 		const auto op = static_cast<ProbeOpcode>(command.front());
-		if (op == ProbeOpcode::SetProbeOverlay || op == ProbeOpcode::PollProbeOverlay)
+		if (op == ProbeOpcode::SetProbeOverlay || op == ProbeOpcode::PollProbeOverlay ||
+			op == ProbeOpcode::SetProbeOverlayControls || op == ProbeOpcode::PollProbeOverlayControls)
 		{
 			std::vector<u8> reply(5);
 			if (!ParseOverlayCommandDirect(command, reply))
@@ -1131,11 +1239,12 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::CaptureGSFrame))
+				command.front() <= static_cast<u8>(ProbeOpcode::PollProbeOverlayControls))
 			{
 				const auto op = static_cast<ProbeOpcode>(command.front());
 				used_probe = used_probe || VMManager::HasValidVM() ||
-					op == ProbeOpcode::SetProbeOverlay || op == ProbeOpcode::PollProbeOverlay;
+					op == ProbeOpcode::SetProbeOverlay || op == ProbeOpcode::PollProbeOverlay ||
+					op == ProbeOpcode::SetProbeOverlayControls || op == ProbeOpcode::PollProbeOverlayControls;
 				res = ParseProbeCommand(command);
 			}
 			else

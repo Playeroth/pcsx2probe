@@ -65,19 +65,51 @@ namespace ProbeOverlayUI
 		std::string label;
 	};
 
+	struct Button
+	{
+		u8 id = 0;
+		bool enabled = true;
+		u8 row = 0;
+		std::string label;
+	};
+
+	struct TextInput
+	{
+		u8 id = 0;
+		u32 revision = 0;
+		std::string label;
+		std::string placeholder;
+		std::string value;
+	};
+
+	struct InputValue
+	{
+		u8 id = 0;
+		u32 revision = 0;
+		std::string value;
+	};
+
 	struct Snapshot
 	{
+		u64 generation = 0;
 		bool visible = false;
 		std::string title;
 		std::vector<Toggle> toggles;
+		std::vector<Button> buttons;
+		std::vector<TextInput> inputs;
 		std::vector<std::string> lines;
 	};
 
 	void SetVisible(bool visible);
 	void SetState(bool visible, std::string title, std::vector<Toggle> toggles, std::vector<std::string> lines);
+	void SetControls(std::vector<Button> buttons, std::vector<TextInput> inputs);
 	void PollEvents(bool& out_visible, std::vector<std::pair<u8, u8>>& out_events);
+	void PollControlEvents(std::vector<u8>& out_clicks, std::vector<u8>& out_submits, std::vector<InputValue>& out_values);
 	void GetSnapshot(Snapshot& out_snapshot);
 	void RecordToggleEvent(u8 id, bool state);
+	void RecordButtonEvent(u8 id);
+	void RecordInputChange(u8 id, u32 revision, std::string value);
+	void RecordInputSubmit(u8 id, u32 revision);
 	void SetStateChangedCallback(std::function<void()> callback);
 	void Clear();
 	void Draw();
