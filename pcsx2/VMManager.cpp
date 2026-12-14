@@ -1668,6 +1668,7 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 
 	Console.WriteLn("VM subsystems initialized in %.2f ms", init_timer.GetTimeMilliseconds());
 	s_state.store(VMState::Paused, std::memory_order_release);
+	PINEServer::BumpSessionEpoch();
 	Host::OnVMStarted();
 	FullscreenUI::OnVMStarted();
 	UpdateInhibitScreensaver(EmuConfig.InhibitScreensaver);
@@ -1694,6 +1695,7 @@ void VMManager::Shutdown(bool save_resume_state)
 	// we'll probably already be stopping (this is how Qt calls shutdown),
 	// but just in case, so any of the stuff we call here knows we don't have a valid VM.
 	s_state.store(VMState::Stopping, std::memory_order_release);
+	PINEServer::BumpSessionEpoch();
 
 	SetTimerResolutionIncreased(false);
 
@@ -1851,6 +1853,7 @@ void VMManager::Reset()
 	}
 
 	ResetFrameLimiter();
+	PINEServer::BumpSessionEpoch();
 
 	// If we were paused, state won't be resetting, so don't flip back to running.
 	if (s_state.load(std::memory_order_acquire) == VMState::Resetting)
@@ -1948,6 +1951,7 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 	if (!SaveState_UnzipFromDisk(filename, error))
 		return false;
 
+	PINEServer::BumpSessionEpoch();
 	Host::OnSaveStateLoaded(filename, true);
 	if (g_InputRecording.isActive())
 	{

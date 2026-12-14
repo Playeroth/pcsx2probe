@@ -43,7 +43,23 @@ namespace PINEServer
 		SetProbeOverlayControls = 0x96,
 		PollProbeOverlayControls = 0x97,
 		SetPaused = 0x98,
+		GetProbeCapabilities = 0x99,
+		ReadEmulationClock = 0x9a,
 	};
+
+	enum ProbeFeatureFlag : u64
+	{
+		CAP_SPU2_TAP = 1ULL << 0,
+		CAP_GS_TAP = 1ULL << 1,
+		CAP_PAD_SCHEDULE = 1ULL << 2,
+		CAP_OVERLAY_CONTROLS = 1ULL << 3,
+		CAP_SET_PAUSED = 1ULL << 4,
+		CAP_COMMON_CLOCK = 1ULL << 5,
+	};
+
+	u64 BumpSessionEpoch();
+	u64 GetSessionEpoch();
+
 	bool IsInitialized();
 	int GetSlot();
 

@@ -126,6 +126,9 @@ namespace PINEServer
 	// Whether the socket processing thread should stop executing/is stopped.
 	static std::atomic_bool s_end{true};
 
+	// Monotonic counter incremented on VM boot, reset, savestate load, and shutdown.
+	static std::atomic<u64> s_session_epoch{0};
+
 	/**
 	 * Maximum memory used by an IPC message request.
 	 * Equivalent to 50,000 Write64 requests.
@@ -380,6 +383,16 @@ bool PINEServer::IsInitialized()
 int PINEServer::GetSlot()
 {
 	return s_slot;
+}
+
+u64 PINEServer::BumpSessionEpoch()
+{
+	return s_session_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+u64 PINEServer::GetSessionEpoch()
+{
+	return s_session_epoch.load(std::memory_order_acquire);
 }
 
 std::vector<u8>& PINEServer::MakeOkIPC(std::vector<u8>& ret_buffer, uint32_t size = 5)
@@ -930,6 +943,34 @@ namespace PINEServer
 				AppendProbeValue<u8>(reply, changed);
 				return true;
 			}
+			case ProbeOpcode::ReadEmulationClock:
+			{
+				if (!args.empty())
+					return false;
+				u8 vm_state = static_cast<u8>(EmuStatus::Shutdown);
+				switch (VMManager::GetState())
+				{
+					case VMState::Running:
+						vm_state = static_cast<u8>(EmuStatus::Running);
+						break;
+					case VMState::Paused:
+						vm_state = static_cast<u8>(EmuStatus::Paused);
+						break;
+					default:
+						vm_state = static_cast<u8>(EmuStatus::Shutdown);
+						break;
+				}
+				AppendProbeValue<u64>(reply, GetSessionEpoch());
+				AppendProbeValue<u8>(reply, vm_state);
+				AppendProbeValue<u8>(reply, 0); // flags (reserved)
+				AppendProbeValue<u16>(reply, 0); // reserved
+				AppendProbeValue<u64>(reply, cpuRegs.cycle);
+				AppendProbeValue<u32>(reply, Cycles);
+				AppendProbeValue<u32>(reply, static_cast<u32>(g_FrameCount));
+				AppendProbeValue<u32>(reply, static_cast<u32>(Pad::GetProbePadCompletedPolls(0)));
+				AppendProbeValue<u32>(reply, SPU2::GetConsoleSampleRate());
+				return true;
+			}
 		}
 		return false;
 	}
@@ -1135,6 +1176,29 @@ namespace PINEServer
 			return {5, MakeFailIPC(s_ret_buffer)};
 
 		const auto op = static_cast<ProbeOpcode>(command.front());
+		if (op == ProbeOpcode::GetProbeCapabilities)
+		{
+			if (command.size() != 1)
+				return {5, MakeFailIPC(s_ret_buffer)};
+			std::vector<u8> reply(5);
+			constexpr u32 kProtocolVersion = 1;
+			constexpr u8 kMinOpcode = static_cast<u8>(ProbeOpcode::ReadIOP32);
+			constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ReadEmulationClock);
+			constexpr u64 kOpcodeMask = (1ULL << (kMaxOpcode - kMinOpcode + 1)) - 1ULL;
+			constexpr u64 kFeatureFlags =
+				CAP_SPU2_TAP | CAP_GS_TAP | CAP_PAD_SCHEDULE |
+				CAP_OVERLAY_CONTROLS | CAP_SET_PAUSED | CAP_COMMON_CLOCK;
+			AppendProbeValue<u32>(reply, kProtocolVersion);
+			AppendProbeValue<u8>(reply, kMinOpcode);
+			AppendProbeValue<u8>(reply, kMaxOpcode);
+			AppendProbeValue<u16>(reply, 0);
+			AppendProbeValue<u64>(reply, kOpcodeMask);
+			AppendProbeValue<u64>(reply, kFeatureFlags);
+			AppendProbeValue<u64>(reply, GetSessionEpoch());
+			const u32 size = static_cast<u32>(reply.size());
+			MakeOkIPC(reply, size);
+			return {static_cast<int>(size), std::move(reply)};
+		}
 		if (op == ProbeOpcode::SetProbeOverlay || op == ProbeOpcode::PollProbeOverlay ||
 			op == ProbeOpcode::SetProbeOverlayControls || op == ProbeOpcode::PollProbeOverlayControls)
 		{
@@ -1257,12 +1321,15 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::SetPaused))
+				command.front() <= static_cast<u8>(ProbeOpcode::ReadEmulationClock))
 			{
 				const auto op = static_cast<ProbeOpcode>(command.front());
-				used_probe = used_probe || VMManager::HasValidVM() ||
-					op == ProbeOpcode::SetProbeOverlay || op == ProbeOpcode::PollProbeOverlay ||
-					op == ProbeOpcode::SetProbeOverlayControls || op == ProbeOpcode::PollProbeOverlayControls;
+				if (op != ProbeOpcode::GetProbeCapabilities && op != ProbeOpcode::ReadEmulationClock)
+				{
+					used_probe = used_probe || VMManager::HasValidVM() ||
+						op == ProbeOpcode::SetProbeOverlay || op == ProbeOpcode::PollProbeOverlay ||
+						op == ProbeOpcode::SetProbeOverlayControls || op == ProbeOpcode::PollProbeOverlayControls;
+				}
 				res = ParseProbeCommand(command);
 			}
 			else

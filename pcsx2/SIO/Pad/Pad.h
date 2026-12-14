@@ -135,6 +135,7 @@ namespace Pad
 		std::span<const ProbePadScheduleSegment> segments, ProbePadTickScheduleResult& out_result);
 	bool ReadProbePadScheduleStatus(u8 unifiedSlot, ProbePadTickScheduleResult& out_result);
 	bool ReadProbePadEvents(u8 unifiedSlot, ProbePadEventsResult& out_result);
+	u64 GetProbePadCompletedPolls(u8 unifiedSlot);
 	void ResetProbePadOverride(u8 unifiedSlot);
 	void ResetAllProbePadOverrides();
 }; // namespace Pad

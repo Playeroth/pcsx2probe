@@ -32,6 +32,16 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 | `0x8E` | `SetProbeOverlay` | Display, hide, or update a generic probe tool panel (detached Qt6 window in GUI mode; ImGui fallback in no-GUI mode) with title, checkboxes, and monospace text lines. |
 | `0x8F` | `PollProbeOverlay` | Query overlay visibility and drain pending checkbox toggle events. |
 | `0x90` | `WriteEECode32` | Write a 32-bit aligned word to EE RAM and invalidate the corresponding recompiler cache entry. |
+| `0x91` | `SetPadSchedule` | Schedule a multi-segment virtual DualShock 2 input timeline anchored to an EE tick counter. |
+| `0x92` | `ReadPadScheduleStatus` | Read active status and progress of the scheduled DualShock 2 timeline. |
+| `0x93` | `SetGSPrimTap` | Enable/configure GS primitive capture tap. |
+| `0x94` | `ReadGSPrimFrame` | Read the latest captured GS primitive frame snapshot. |
+| `0x95` | `CaptureGSFrame` | Capture the current GS display frame as an encoded PNG buffer. |
+| `0x96` | `SetProbeOverlayControls` | Configure interactive buttons and text inputs on the detached probe overlay window. |
+| `0x97` | `PollProbeOverlayControls` | Drain pending overlay button clicks, text submits, and text input values. |
+| `0x98` | `SetPaused` | Pause (`0x01`) or resume (`0x00`) the active VM on the CPU thread; replies `[u8 paused_now, u8 changed]`. |
+| `0x99` | `GetProbeCapabilities` | Query probe protocol version, implemented opcode range/bitmask, feature flags, and monotonic `session_epoch` (callable without a running VM). |
+| `0x9A` | `ReadEmulationClock` | Atomically snapshot `(session_epoch, vm_state, ee_cycles, spu2_ticks, vsync_frame, pad_poll_seq, spu2_sample_rate)` on the CPU thread. |
 
 ### Remote Probe Window Protocol (`0x8E` / `0x8F`)
 
@@ -41,6 +51,9 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 - **`0x8E` Full update:** `[0x01, u8 title_len, title..., u8 toggle_count (<=16), (u8 id, u8 state, u8 label_len, label...)..., u8 line_count (<=32), (u8 text_len, text...)...]`. Preserves any unpolled click-queue state for matching toggle IDs.
 - **`0x8F` Poll reply:** `[u8 visible, u8 event_count, (u8 toggle_id, u8 new_state)...]`.
 - **`0x90` EE code write:** `[u32 addr (4-byte aligned), u32 value]` — writes EE RAM on the CPU thread and calls `Cpu->Clear(addr, 1)`.
+- **`0x98` Pause control:** `[u8 want_paused]` (`0` = resume, non-zero = pause) → `[u8 paused_now, u8 changed]`.
+- **`0x99` Probe capabilities:** `[]` → `[u32 protocol_version, u8 min_opcode, u8 max_opcode, u16 reserved, u64 opcode_mask, u64 feature_flags, u64 session_epoch]` (32 bytes LE).
+- **`0x9A` Emulation clock:** `[]` → `[u64 session_epoch, u8 vm_state, u8 flags, u16 reserved, u64 ee_cycles, u32 spu2_ticks, u32 vsync_frame, u32 pad_poll_seq, u32 spu2_sample_rate]` (36 bytes LE).
 
 ## Building & Deploying (`build-msvc`)
 

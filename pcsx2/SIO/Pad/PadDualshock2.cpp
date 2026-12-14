@@ -211,6 +211,13 @@ bool Pad::ReadProbePadEvents(u8 unifiedSlot, ProbePadEventsResult& out_result)
 	return true;
 }
 
+u64 Pad::GetProbePadCompletedPolls(u8 unifiedSlot)
+{
+	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS)
+		return 0;
+	return s_probe_pad_slots[unifiedSlot].completed_polls;
+}
+
 void Pad::ResetProbePadOverride(u8 unifiedSlot)
 {
 	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS)
