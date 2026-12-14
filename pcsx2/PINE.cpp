@@ -234,6 +234,8 @@ namespace PINEServer
 		}
 		if (domain == 1)
 		{
+			if (!iopMem)
+				return false;
 			if (width == 1)
 				out_val = iopMemRead8(offset);
 			else if (width == 2)
@@ -1430,6 +1432,64 @@ namespace PINEServer
 				AppendProbeValue<u16>(reply, 0);
 				return true;
 			}
+			case ProbeOpcode::ReadVoiceEventsEx:
+			{
+				if (args.size() != 8)
+					return false;
+				const u32 start_cursor = ReadProbeValue<u32>(args, 0);
+				const u32 max_events = ReadProbeValue<u32>(args, 4);
+				if (max_events > 4096)
+					return false;
+				const auto events = SPU2::GetProbeVoiceEvents();
+				const u32 total = static_cast<u32>(events.size());
+				const u32 clamped_start = std::min(start_cursor, total);
+				const u32 available = total - clamped_start;
+				const u32 returned = std::min(available, max_events);
+				const u32 next_cursor = clamped_start + returned;
+				const u32 remaining = total - next_cursor;
+				AppendProbeValue<u64>(reply, GetSessionEpoch());
+				AppendProbeValue<u32>(reply, SPU2::GetProbeEpoch());
+				AppendProbeValue<u32>(reply, next_cursor);
+				AppendProbeValue<u32>(reply, returned);
+				AppendProbeValue<u32>(reply, remaining);
+				AppendProbeValue<u32>(reply, SPU2::GetProbeLostVoiceEvents());
+				AppendProbeValue<u32>(reply, SPU2::GetProbeResetCount());
+				for (const SPU2::ProbeVoiceEvent& event : events.subspan(clamped_start, returned))
+				{
+					AppendProbeValue(reply, event.tick);
+					AppendProbeValue(reply, event.ssa);
+					AppendProbeValue(reply, event.gain_left);
+					AppendProbeValue(reply, event.gain_right);
+					AppendProbeValue(reply, event.pitch);
+					AppendProbeValue(reply, event.adsr1);
+					AppendProbeValue(reply, event.adsr2);
+					AppendProbeValue(reply, event.id);
+					AppendProbeValue(reply, event.key_on);
+				}
+				return true;
+			}
+			case ProbeOpcode::ReadMixTraceEx:
+			{
+				if (args.size() != 8)
+					return false;
+				const u32 epoch = ReadProbeValue<u32>(args, 0);
+				const u32 count = ReadProbeValue<u32>(args, 4);
+				if (count > 2048)
+					return false;
+				std::array<SPU2::ProbeMixFrame, 2048> frames;
+				SPU2::ProbePCMRead result;
+				if (!SPU2::ReadProbeMixTrace(epoch, std::span(frames).first(count), result))
+					return false;
+				AppendProbeValue<u64>(reply, GetSessionEpoch());
+				AppendProbeValue<u32>(reply, epoch);
+				AppendProbeValue<u32>(reply, result.first_tick);
+				AppendProbeValue<u32>(reply, result.frames);
+				AppendProbeValue<u32>(reply, result.dropped);
+				for (const auto& frame : std::span(frames).first(result.frames))
+					for (s32 sample : frame)
+						AppendProbeValue(reply, sample);
+				return true;
+			}
 		}
 		return false;
 	}
@@ -1642,11 +1702,12 @@ namespace PINEServer
 			std::vector<u8> reply(5);
 			constexpr u32 kProtocolVersion = 1;
 			constexpr u8 kMinOpcode = static_cast<u8>(ProbeOpcode::ReadIOP32);
-			constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ResetMemoryWatches);
+			constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ReadMixTraceEx);
 			constexpr u64 kOpcodeMask = (1ULL << (kMaxOpcode - kMinOpcode + 1)) - 1ULL;
 			constexpr u64 kFeatureFlags =
 				CAP_SPU2_TAP | CAP_GS_TAP | CAP_PAD_SCHEDULE |
-				CAP_OVERLAY_CONTROLS | CAP_SET_PAUSED | CAP_COMMON_CLOCK | CAP_MEMORY_WATCH;
+				CAP_OVERLAY_CONTROLS | CAP_SET_PAUSED | CAP_COMMON_CLOCK | CAP_MEMORY_WATCH |
+				CAP_VOICE_EVENTS_CURSOR | CAP_MIX_TRACE_EPOCH;
 			AppendProbeValue<u32>(reply, kProtocolVersion);
 			AppendProbeValue<u8>(reply, kMinOpcode);
 			AppendProbeValue<u8>(reply, kMaxOpcode);
@@ -1781,7 +1842,7 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::ResetMemoryWatches))
+				command.front() <= static_cast<u8>(ProbeOpcode::ReadMixTraceEx))
 			{
 				const auto op = static_cast<ProbeOpcode>(command.front());
 				if (op != ProbeOpcode::GetProbeCapabilities && op != ProbeOpcode::ReadEmulationClock)

@@ -45,6 +45,8 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 | `0x9B` | `SetMemoryWatch` | Arm, update, or remove a boundary-sampled EE/IOP memory watch slot (`0..31`) with optional pre-trigger freeze mode. |
 | `0x9C` | `ReadWatchEvents` | Drain or peek timestamped memory-watch events (with exact `[prev_tick -> cur_tick]` boundary intervals) and ring integrity counters. |
 | `0x9D` | `ResetMemoryWatches` | Clear ring/counters (`mode=0`) or disarm all watches and clear ring/counters (`mode=1`). |
+| `0x9E` | `ReadVoiceEventsEx` | Cursor-based SPU2 voice event read stamped with `session_epoch`, `spu2_epoch`, `next_cursor`, `lost_events`, and `reset_count`. |
+| `0x9F` | `ReadMixTraceEx` | `session_epoch`-stamped SPU2 mix trace read alongside `0x89`/`0x8A`. |
 
 ### Remote Probe Window Protocol (`0x8E` / `0x8F`)
 
@@ -60,6 +62,9 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 - **`0x9B` Memory watch:** `[u8 slot_id (0..31), u8 action (0/1), u8 domain (0=EE,1=IOP), u8 width (1/2/4), u32 address, u32 condition (0..4), u32 compare_value, u32 compare_mask, u16 post_trigger_events (<4096), u8 sample_mask, u8 flags]` (24 bytes LE) → `[u8 slot_id, u8 active_count, u16 reserved, u32 initial_value, u32 ring_capacity]` (12 bytes LE).
 - **`0x9C` Read watch events:** `[u16 max_events (<=1024), u8 flags (bit0=PEEK, bit1=UNFREEZE, 0x03 invalid), u8 reserved=0]` (4 bytes LE) → 36-byte header + N × 56-byte `[session_epoch, prev_ee_cycles, ee_cycles, prev_spu2_ticks, spu2_ticks, prev_vsync_frame, vsync_frame, pad_poll_seq, watch_id, sample_point, event_flags, old_val, new_val]` records.
 - **`0x9D` Reset memory watches:** `[u8 mode (0=clear ring/re-seed, 1=disarm all+clear)]` → `[u8 active_watches, u8 ring_state, u16 reserved]` (4 bytes LE).
+- **`0x9E` Read voice events (cursor):** `[u32 start_cursor, u32 max_events (<=4096)]` (8 bytes LE) → 32-byte header `[u64 session_epoch, u32 spu2_epoch, u32 next_cursor, u32 returned_events, u32 remaining_events, u32 lost_events, u32 reset_count]` + N × 24-byte `ProbeVoiceEvent` records.
+- **`0x9F` Read mix trace (epoch-stamped):** `[u32 epoch, u32 count (<=2048)]` (8 bytes LE) → 24-byte header `[u64 session_epoch, u32 epoch, u32 first_tick, u32 frames, u32 dropped]` + N × 12 × `s32` samples.
+- **CLI `-pause`:** Starts the VM paused immediately after boot/`-statefile` restore (without modifying `PCSX2.ini`).
 
 ## Building & Deploying (`build-msvc`)
 

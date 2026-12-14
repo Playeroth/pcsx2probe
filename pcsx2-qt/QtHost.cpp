@@ -92,6 +92,7 @@ static bool s_batch_mode = false;
 static bool s_nogui_mode = false;
 static bool s_start_big_picture_mode = false;
 static bool s_start_fullscreen = false;
+static bool s_start_paused_cli = false;
 static bool s_test_config_and_exit = false;
 static bool s_run_setup_wizard = false;
 static bool s_cleanup_after_update = false;
@@ -235,7 +236,7 @@ void EmuThread::startVM(std::shared_ptr<VMBootParameters> boot_params)
 			return;
 		}
 
-		if (!Host::GetBoolSettingValue("UI", "StartPaused", false))
+		if (!s_start_paused_cli && !Host::GetBoolSettingValue("UI", "StartPaused", false))
 		{
 			// This will come back and call OnVMResumed().
 			VMManager::SetState(VMState::Running);
@@ -2157,6 +2158,7 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -slowboot: Force slow boot for provided filename.\n");
 	std::fprintf(stderr, "  -state <index>: Loads specified save state by index.\n");
 	std::fprintf(stderr, "  -statefile <filename>: Loads state from the specified filename.\n");
+	std::fprintf(stderr, "  -pause: Starts the VM paused immediately after initialization/state load.\n");
 	std::fprintf(stderr, "  -fullscreen: Enters fullscreen mode immediately after starting.\n");
 	std::fprintf(stderr, "  -nofullscreen: Prevents fullscreen mode from triggering if enabled.\n");
 	std::fprintf(stderr, "  -bigpicture: Forces PCSX2 to use the Big Picture mode (useful for controller-only and couch play).\n");
@@ -2292,6 +2294,11 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			else if (CHECK_ARG(QStringLiteral("-nofullscreen")))
 			{
 				AutoBoot(autoboot)->fullscreen = false;
+				continue;
+			}
+			else if (CHECK_ARG(QStringLiteral("-pause")))
+			{
+				s_start_paused_cli = true;
 				continue;
 			}
 			else if (CHECK_ARG(QStringLiteral("-earlyconsolelog")))

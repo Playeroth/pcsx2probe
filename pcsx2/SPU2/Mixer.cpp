@@ -44,6 +44,7 @@ namespace
 	std::array<SPU2::ProbeVoiceEvent, 4096> s_probe_events{};
 	u32 s_probe_event_count = 0;
 	u32 s_probe_event_loss = 0;
+	u32 s_probe_reset_count = 0;
 } // namespace
 
 SPU2::ProbeMixerSettings SPU2::GetProbeMixerSettings()
@@ -72,6 +73,7 @@ void SPU2::SetProbeTap(ProbeTap tap)
 	if (tap != ProbeTap::Off)
 	{
 		++s_probe_epoch;
+		++s_probe_reset_count;
 		s_probe_mix_trace = (tap == ProbeTap::MixTrace);
 		s_probe_read = 0;
 		s_probe_size = 0;
@@ -86,6 +88,7 @@ void SPU2::SetProbeTap(ProbeTap tap)
 void SPU2::ResetProbe()
 {
 	++s_probe_epoch;
+	++s_probe_reset_count;
 	s_probe_mix_trace = false;
 	s_probe_settings = {};
 	s_probe_size = 0;
@@ -120,6 +123,16 @@ std::span<const SPU2::ProbeVoiceEvent> SPU2::GetProbeVoiceEvents()
 u32 SPU2::GetProbeLostVoiceEvents()
 {
 	return s_probe_event_loss;
+}
+
+u32 SPU2::GetProbeEpoch()
+{
+	return s_probe_epoch;
+}
+
+u32 SPU2::GetProbeResetCount()
+{
+	return s_probe_reset_count;
 }
 
 static bool ReserveProbeFrame(u32& index)

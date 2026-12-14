@@ -121,6 +121,8 @@ void ResetProbe();
 void RecordProbeKeyEvent(u32 core, u32 voice, bool key_on);
 std::span<const ProbeVoiceEvent> GetProbeVoiceEvents();
 u32 GetProbeLostVoiceEvents();
+u32 GetProbeEpoch();
+u32 GetProbeResetCount();
 
 } // namespace SPU2
 
