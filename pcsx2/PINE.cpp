@@ -1755,7 +1755,7 @@ namespace PINEServer
 
 		// The emulation thread may be stopping PINE and waiting to join this thread.
 		std::unique_lock lock(request->mutex);
-		const auto wait_ms = (op == ProbeOpcode::CaptureGSFrame) ? std::chrono::milliseconds(1000) : std::chrono::milliseconds(500);
+		const auto wait_ms = (op == ProbeOpcode::CaptureGSFrame) ? std::chrono::milliseconds(3000) : std::chrono::milliseconds(2500);
 		if (!request->completed.wait_for(lock, wait_ms, [&request] { return request->done; }))
 		{
 			request->cancelled = true;
