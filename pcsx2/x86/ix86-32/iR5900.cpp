@@ -9,6 +9,7 @@
 #include "Host.h"
 #include "Memory.h"
 #include "Patch.h"
+#include "ProbeEETrace.h"
 #include "R3000A.h"
 #include "R5900OpcodeTables.h"
 #include "VMManager.h"
@@ -1680,6 +1681,94 @@ bool encodeMemcheck()
 	return true;
 }
 
+bool encodeProbeExecTap()
+{
+	const int flags = ProbeEETrace::IsExecTapNeeded(pc);
+	if (flags == 0)
+		return false;
+	iFlushCall(FLUSH_EVERYTHING | FLUSH_PC);
+	if (flags & 1)
+		xFastCall((void*)ProbeEETrace::OnExecTapHit, pc);
+	if (flags & 2)
+		xFastCall((void*)ProbeEETrace::OnExecTapHit, pc + 4);
+	return true;
+}
+
+static void recProbeHwWatch(u32 op, u32 bits, bool store, u32 inst_pc)
+{
+	u32 min_start = 0, max_end = 0;
+	u8 cond_union = 0;
+	if (!ProbeEETrace::GetHwWatchBounds(min_start, max_end, cond_union))
+		return;
+	if (store && (cond_union & (ProbeEETrace::kHwCondWrite | ProbeEETrace::kHwCondWriteOnChange)) == 0)
+		return;
+	if (!store && (cond_union & ProbeEETrace::kHwCondRead) == 0)
+		return;
+
+	iFlushCall(FLUSH_EVERYTHING | FLUSH_PC);
+
+	_eeMoveGPRtoR(ecx, (op >> 21) & 0x1F, false);
+	if (static_cast<s16>(op) != 0)
+		xADD(ecx, static_cast<s16>(op));
+	if (bits == 128)
+		xAND(ecx, ~0x0F);
+
+	xFastCall((void*)standardizeBreakpointAddress, ecx);
+	xMOV(ecx, eax);
+	xMOV(edx, eax);
+	xADD(edx, bits / 8);
+
+	// Unsigned bounding-box pre-check: access_addr < max_end && min_start < access_addr + size
+	xMOV(eax, max_end);
+	xCMP(ecx, eax);
+	xForwardJAE32 skip1;
+
+	xMOV(eax, min_start);
+	xCMP(eax, edx);
+	xForwardJAE32 skip2;
+
+	const u32 packed_size_write = (bits / 8) | (store ? (1u << 8) : 0u);
+	xMOV(arg1regd, ecx);
+	xMOV(arg2regd, inst_pc);
+	xMOV(arg3reg, packed_size_write);
+	xMOV(arg4reg, op);
+	xFastCall((void*)ProbeEETrace::OnHwWatchCandidate);
+
+	skip1.SetTarget();
+	skip2.SetTarget();
+}
+
+bool encodeProbeHwWatch()
+{
+	const int needed = ProbeEETrace::IsHwWatchNeeded(pc);
+	if (needed == 0)
+		return false;
+
+	const u32 inst_pc = (needed == 2) ? (pc + 4) : pc;
+	const u32 op = memRead32(inst_pc);
+	const OPCODE& opcode = GetInstruction(op);
+	const bool store = (opcode.flags & IS_STORE) != 0;
+	switch (opcode.flags & MEMTYPE_MASK)
+	{
+		case MEMTYPE_BYTE:
+			recProbeHwWatch(op, 8, store, inst_pc);
+			break;
+		case MEMTYPE_HALF:
+			recProbeHwWatch(op, 16, store, inst_pc);
+			break;
+		case MEMTYPE_WORD:
+			recProbeHwWatch(op, 32, store, inst_pc);
+			break;
+		case MEMTYPE_DWORD:
+			recProbeHwWatch(op, 64, store, inst_pc);
+			break;
+		case MEMTYPE_QWORD:
+			recProbeHwWatch(op, 128, store, inst_pc);
+			break;
+	}
+	return true;
+}
+
 void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 {
 	if (EmuConfig.EnablePatches)
@@ -1690,6 +1779,8 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 	{
 		if(encodeBreakpoint() || encodeMemcheck())
 			xFastCall((void*)CBreakPoints::CommitClearSkipFirst, BREAKPOINT_EE);
+		encodeProbeExecTap();
+		encodeProbeHwWatch();
 	}
 	else
 	{
@@ -2312,10 +2403,13 @@ static void recRecompile(const u32 startpc)
 	s32 timeout_reg = -1;
 	bool is_timeout_loop = true;
 
-	// compile breakpoints as individual blocks
-	const int n1 = isBreakpointNeeded(i);
-	const int n2 = isMemcheckNeeded(i);
-	const int n = std::max<int>(n1, n2);
+	// compile breakpoints and probe trace hooks as individual blocks
+	const auto flagsToInsts = [](int f) -> int { return (f & 2) ? 2 : (f ? 1 : 0); };
+	const int n1 = flagsToInsts(isBreakpointNeeded(i));
+	const int n2 = flagsToInsts(isMemcheckNeeded(i));
+	const int n3 = flagsToInsts(ProbeEETrace::IsExecTapNeeded(i));
+	const int n4 = flagsToInsts(ProbeEETrace::IsHwWatchNeeded(i));
+	const int n = std::max({n1, n2, n3, n4});
 	if (n != 0)
 	{
 		s_nEndBlock = i + n * 4;
@@ -2326,8 +2420,9 @@ static void recRecompile(const u32 startpc)
 	{
 		BASEBLOCK* pblock = PC_GETBLOCK(i);
 
-		// stop before breakpoints
-		if (isBreakpointNeeded(i) != 0 || isMemcheckNeeded(i) != 0)
+		// stop before breakpoints or probe trace hooks
+		if (isBreakpointNeeded(i) != 0 || isMemcheckNeeded(i) != 0 ||
+			ProbeEETrace::IsExecTapNeeded(i) != 0 || ProbeEETrace::IsHwWatchNeeded(i) != 0)
 		{
 			s_nEndBlock = i;
 			break;

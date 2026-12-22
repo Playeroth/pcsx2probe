@@ -19,6 +19,7 @@
 #include "MTGS.h"
 #include "common/Image.h"
 #include "PINE.h"
+#include "ProbeEETrace.h"
 #include "VMManager.h"
 #include "vtlb.h"
 #include "common/Error.h"
@@ -646,6 +647,7 @@ void PINEServer::NotifyProbeWatchDiscontinuity()
 	s_watch_state.active_count = 0;
 	s_watch_active.store(false, std::memory_order_release);
 	++s_watch_state.discontinuities;
+	ProbeEETrace::NotifyDiscontinuity();
 }
 
 void PINEServer::ResetProbeWatches(bool disarm_all)
@@ -1490,6 +1492,158 @@ namespace PINEServer
 						AppendProbeValue(reply, sample);
 				return true;
 			}
+			case ProbeOpcode::SetExecTap:
+			{
+				if (args.size() != 12)
+					return false;
+				const u8 slot_id = args[0];
+				const u8 action = args[1];
+				const u16 flags = ReadProbeValue<u16>(args, 2);
+				const u32 pc_addr = ReadProbeValue<u32>(args, 4);
+				const u32 max_hits = ReadProbeValue<u32>(args, 8);
+				u8 active_count = 0;
+				u32 ring_cap = 0;
+				if (!ProbeEETrace::SetExecTap(slot_id, action, flags, pc_addr, max_hits, active_count, ring_cap))
+					return false;
+				AppendProbeValue<u8>(reply, slot_id);
+				AppendProbeValue<u8>(reply, active_count);
+				AppendProbeValue<u16>(reply, 0);
+				AppendProbeValue<u32>(reply, ring_cap);
+				return true;
+			}
+			case ProbeOpcode::ReadExecTrace:
+			{
+				if (args.size() != 4)
+					return false;
+				const u16 max_events = ReadProbeValue<u16>(args, 0);
+				const u8 flags = args[2];
+				const u8 reserved = args[3];
+				if (reserved != 0)
+					return false;
+				ProbeEETrace::RingReadHeader hdr{};
+				std::vector<ProbeEETrace::ExecTapEvent> events;
+				if (!ProbeEETrace::ReadExecTrace(max_events, flags, hdr, events))
+					return false;
+				AppendProbeValue<u64>(reply, hdr.session_epoch);
+				AppendProbeValue<u32>(reply, hdr.returned);
+				AppendProbeValue<u32>(reply, hdr.remaining);
+				AppendProbeValue<u32>(reply, hdr.total_hits);
+				AppendProbeValue<u32>(reply, hdr.overwritten);
+				AppendProbeValue<u32>(reply, hdr.dropped);
+				AppendProbeValue<u32>(reply, hdr.discontinuities);
+				AppendProbeValue<u8>(reply, hdr.active_count);
+				AppendProbeValue<u8>(reply, hdr.ring_state);
+				AppendProbeValue<u16>(reply, hdr.reserved);
+				for (const ProbeEETrace::ExecTapEvent& ev : events)
+				{
+					AppendProbeValue<u64>(reply, ev.session_epoch);
+					AppendProbeValue<u64>(reply, ev.ee_cycles);
+					AppendProbeValue<u32>(reply, ev.vsync_frame);
+					AppendProbeValue<u32>(reply, ev.pad_poll_seq);
+					AppendProbeValue<u8>(reply, ev.tap_id);
+					AppendProbeValue<u8>(reply, ev.event_flags);
+					AppendProbeValue<u16>(reply, ev.reserved);
+					AppendProbeValue<u32>(reply, ev.pc);
+					AppendProbeValue<u32>(reply, ev.ra);
+					AppendProbeValue<u32>(reply, ev.sp);
+					AppendProbeValue<u32>(reply, ev.v0);
+					AppendProbeValue<u32>(reply, ev.v1);
+					AppendProbeValue<u32>(reply, ev.a0);
+					AppendProbeValue<u32>(reply, ev.a1);
+					AppendProbeValue<u32>(reply, ev.a2);
+					AppendProbeValue<u32>(reply, ev.a3);
+					AppendProbeValue<u32>(reply, ev.s0);
+					AppendProbeValue<u32>(reply, ev.s1);
+					AppendProbeValue<u32>(reply, ev.f12_bits);
+				}
+				return true;
+			}
+			case ProbeOpcode::ResetExecTaps:
+			{
+				if (args.size() != 1 || args[0] > 1)
+					return false;
+				u8 active_count = 0;
+				u8 ring_state = 0;
+				ProbeEETrace::ResetExecTaps(args[0] == 1, active_count, ring_state);
+				AppendProbeValue<u8>(reply, active_count);
+				AppendProbeValue<u8>(reply, ring_state);
+				AppendProbeValue<u16>(reply, 0);
+				return true;
+			}
+			case ProbeOpcode::SetHwWatchpoint:
+			{
+				if (args.size() != 16)
+					return false;
+				const u8 slot_id = args[0];
+				const u8 action = args[1];
+				const u8 cond_mask = args[2];
+				const u8 flags = args[3];
+				const u32 start_addr = ReadProbeValue<u32>(args, 4);
+				const u32 end_addr = ReadProbeValue<u32>(args, 8);
+				const u32 max_hits = ReadProbeValue<u32>(args, 12);
+				u8 active_count = 0;
+				u32 ring_cap = 0;
+				if (!ProbeEETrace::SetHwWatchpoint(slot_id, action, cond_mask, flags, start_addr, end_addr, max_hits, active_count, ring_cap))
+					return false;
+				AppendProbeValue<u8>(reply, slot_id);
+				AppendProbeValue<u8>(reply, active_count);
+				AppendProbeValue<u16>(reply, 0);
+				AppendProbeValue<u32>(reply, ring_cap);
+				return true;
+			}
+			case ProbeOpcode::ReadHwWatchEvents:
+			{
+				if (args.size() != 4)
+					return false;
+				const u16 max_events = ReadProbeValue<u16>(args, 0);
+				const u8 flags = args[2];
+				const u8 reserved = args[3];
+				if (reserved != 0)
+					return false;
+				ProbeEETrace::RingReadHeader hdr{};
+				std::vector<ProbeEETrace::HwWatchEvent> events;
+				if (!ProbeEETrace::ReadHwWatchEvents(max_events, flags, hdr, events))
+					return false;
+				AppendProbeValue<u64>(reply, hdr.session_epoch);
+				AppendProbeValue<u32>(reply, hdr.returned);
+				AppendProbeValue<u32>(reply, hdr.remaining);
+				AppendProbeValue<u32>(reply, hdr.total_hits);
+				AppendProbeValue<u32>(reply, hdr.overwritten);
+				AppendProbeValue<u32>(reply, hdr.dropped);
+				AppendProbeValue<u32>(reply, hdr.discontinuities);
+				AppendProbeValue<u8>(reply, hdr.active_count);
+				AppendProbeValue<u8>(reply, hdr.ring_state);
+				AppendProbeValue<u16>(reply, hdr.reserved);
+				for (const ProbeEETrace::HwWatchEvent& ev : events)
+				{
+					AppendProbeValue<u64>(reply, ev.session_epoch);
+					AppendProbeValue<u64>(reply, ev.ee_cycles);
+					AppendProbeValue<u32>(reply, ev.vsync_frame);
+					AppendProbeValue<u32>(reply, ev.pad_poll_seq);
+					AppendProbeValue<u8>(reply, ev.watch_id);
+					AppendProbeValue<u8>(reply, ev.access_size);
+					AppendProbeValue<u8>(reply, ev.access_flags);
+					AppendProbeValue<u8>(reply, ev.reserved);
+					AppendProbeValue<u32>(reply, ev.pc);
+					AppendProbeValue<u32>(reply, ev.ra);
+					AppendProbeValue<u32>(reply, ev.access_addr);
+					AppendProbeValue<u32>(reply, ev.old_val);
+					AppendProbeValue<u32>(reply, ev.new_val);
+				}
+				return true;
+			}
+			case ProbeOpcode::ResetHwWatchpoints:
+			{
+				if (args.size() != 1 || args[0] > 1)
+					return false;
+				u8 active_count = 0;
+				u8 ring_state = 0;
+				ProbeEETrace::ResetHwWatchpoints(args[0] == 1, active_count, ring_state);
+				AppendProbeValue<u8>(reply, active_count);
+				AppendProbeValue<u8>(reply, ring_state);
+				AppendProbeValue<u16>(reply, 0);
+				return true;
+			}
 		}
 		return false;
 	}
@@ -1702,12 +1856,12 @@ namespace PINEServer
 			std::vector<u8> reply(5);
 			constexpr u32 kProtocolVersion = 1;
 			constexpr u8 kMinOpcode = static_cast<u8>(ProbeOpcode::ReadIOP32);
-			constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ReadMixTraceEx);
+			constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ResetHwWatchpoints);
 			constexpr u64 kOpcodeMask = (1ULL << (kMaxOpcode - kMinOpcode + 1)) - 1ULL;
 			constexpr u64 kFeatureFlags =
 				CAP_SPU2_TAP | CAP_GS_TAP | CAP_PAD_SCHEDULE |
 				CAP_OVERLAY_CONTROLS | CAP_SET_PAUSED | CAP_COMMON_CLOCK | CAP_MEMORY_WATCH |
-				CAP_VOICE_EVENTS_CURSOR | CAP_MIX_TRACE_EPOCH;
+				CAP_VOICE_EVENTS_CURSOR | CAP_MIX_TRACE_EPOCH | CAP_EXEC_TAP | CAP_HW_WATCHPOINT;
 			AppendProbeValue<u32>(reply, kProtocolVersion);
 			AppendProbeValue<u8>(reply, kMinOpcode);
 			AppendProbeValue<u8>(reply, kMaxOpcode);
@@ -1789,6 +1943,10 @@ void PINEServer::MainLoop()
 			Host::RunOnCPUThread([] {
 				SPU2::ResetProbe();
 				Pad::ResetAllProbePadOverrides();
+				u8 active_tmp = 0;
+				u8 state_tmp = 0;
+				ProbeEETrace::ResetExecTaps(true, active_tmp, state_tmp);
+				ProbeEETrace::ResetHwWatchpoints(true, active_tmp, state_tmp);
 			});
 		}
 
@@ -1842,7 +2000,7 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::ReadMixTraceEx))
+				command.front() <= static_cast<u8>(ProbeOpcode::ResetHwWatchpoints))
 			{
 				const auto op = static_cast<ProbeOpcode>(command.front());
 				if (op != ProbeOpcode::GetProbeCapabilities && op != ProbeOpcode::ReadEmulationClock)

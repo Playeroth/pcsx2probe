@@ -97,6 +97,7 @@ set(pcsx2Sources
 	IopIrq.cpp
 	IopMem.cpp
 	PINE.cpp
+	ProbeEETrace.cpp
 	Mdec.cpp
 	Memory.cpp
 	MMI.cpp
@@ -178,6 +179,7 @@ set(pcsx2Headers
 	IopMem.h
 	LayeredSettingsInterface.h
 	PINE.h
+	ProbeEETrace.h
 	Mdec.h
 	MTGS.h
 	MTVU.h

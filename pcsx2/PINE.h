@@ -50,6 +50,12 @@ namespace PINEServer
 		ResetMemoryWatches = 0x9d,
 		ReadVoiceEventsEx = 0x9e,
 		ReadMixTraceEx = 0x9f,
+		SetExecTap = 0xa0,
+		ReadExecTrace = 0xa1,
+		ResetExecTaps = 0xa2,
+		SetHwWatchpoint = 0xa3,
+		ReadHwWatchEvents = 0xa4,
+		ResetHwWatchpoints = 0xa5,
 	};
 
 	enum ProbeFeatureFlag : u64
@@ -63,6 +69,8 @@ namespace PINEServer
 		CAP_MEMORY_WATCH = 1ULL << 6,
 		CAP_VOICE_EVENTS_CURSOR = 1ULL << 7,
 		CAP_MIX_TRACE_EPOCH = 1ULL << 8,
+		CAP_EXEC_TAP = 1ULL << 9,
+		CAP_HW_WATCHPOINT = 1ULL << 10,
 	};
 
 	u64 BumpSessionEpoch();
