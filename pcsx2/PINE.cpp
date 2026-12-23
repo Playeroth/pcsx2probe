@@ -268,6 +268,56 @@ namespace PINEServer
 		}
 	}
 
+	struct RingRamRange
+	{
+		u32 ee_addr = 0;
+		u16 size = 0;
+	};
+
+	static constexpr u8 kMaxRingRamRanges = 8;
+	static constexpr u16 kMaxRingRamTotalBytes = 256;
+	static std::atomic<bool> s_ring_ram_active{false};
+	static std::mutex s_ring_ram_mutex;
+	static std::vector<RingRamRange> s_ring_ram_ranges;
+	static u64 s_ring_ram_latest_cycle = 0;
+	static std::vector<u8> s_ring_ram_latest_blob;
+
+	static void SnapshotLatestRingRam(u64& out_ee_cycle, std::vector<u8>& out_ram_blob)
+	{
+		const std::lock_guard lock(s_ring_ram_mutex);
+		out_ee_cycle = s_ring_ram_latest_cycle;
+		out_ram_blob = s_ring_ram_latest_blob;
+	}
+
+	static void ClearRingRamConfig()
+	{
+		const std::lock_guard lock(s_ring_ram_mutex);
+		s_ring_ram_active.store(false, std::memory_order_release);
+		s_ring_ram_ranges.clear();
+		s_ring_ram_latest_cycle = 0;
+		s_ring_ram_latest_blob.clear();
+	}
+
+	static constexpr u8 kMaxRamSnapshotSlots = 32;
+	static constexpr size_t kMaxActiveRamSnapshots = 16;
+	static std::mutex s_ram_snapshots_mutex;
+	static std::array<std::unique_ptr<ArchiveEntryList>, kMaxRamSnapshotSlots> s_ram_snapshots;
+
+	static u8 ClearAllRamSnapshots()
+	{
+		const std::lock_guard lock(s_ram_snapshots_mutex);
+		u8 cleared = 0;
+		for (auto& slot : s_ram_snapshots)
+		{
+			if (slot)
+			{
+				slot.reset();
+				++cleared;
+			}
+		}
+		return cleared;
+	}
+
 	/**
 	 * Maximum memory used by an IPC message request.
 	 * Equivalent to 50,000 Write64 requests.
@@ -536,6 +586,18 @@ u64 PINEServer::GetSessionEpoch()
 
 void PINEServer::PollProbeWatches(u8 sample_point)
 {
+	if (sample_point == 1 && s_ring_ram_active.load(std::memory_order_acquire))
+	{
+		const std::lock_guard lock(s_ring_ram_mutex);
+		s_ring_ram_latest_cycle = cpuRegs.cycle;
+		s_ring_ram_latest_blob.clear();
+		for (const RingRamRange& r : s_ring_ram_ranges)
+		{
+			for (u16 i = 0; i < r.size; ++i)
+				s_ring_ram_latest_blob.push_back(vtlb_memRead<mem8_t>(r.ee_addr + i));
+		}
+	}
+
 	if (!s_watch_active.load(std::memory_order_acquire))
 		return;
 
@@ -1644,6 +1706,260 @@ namespace PINEServer
 				AppendProbeValue<u16>(reply, 0);
 				return true;
 			}
+			case ProbeOpcode::SetGSPrimRing:
+			{
+				if (args.size() < 5)
+					return false;
+				const bool enable = (args[0] != 0);
+				const u16 capacity = ReadProbeValue<u16>(args, 1);
+				const bool skip_empty = (args[3] != 0);
+				const u8 range_count = args[4];
+				if (range_count > kMaxRingRamRanges)
+					return false;
+				if (args.size() != static_cast<size_t>(5 + range_count * 6))
+					return false;
+
+				std::vector<RingRamRange> ranges;
+				u16 total_bytes = 0;
+				ranges.reserve(range_count);
+				for (u8 i = 0; i < range_count; ++i)
+				{
+					const size_t off = 5 + static_cast<size_t>(i) * 6;
+					const u32 addr = ReadProbeValue<u32>(args, off);
+					const u16 sz = ReadProbeValue<u16>(args, off + 4);
+					if (static_cast<u32>(total_bytes) + sz > kMaxRingRamTotalBytes)
+						return false;
+					total_bytes += sz;
+					ranges.push_back(RingRamRange{addr, sz});
+				}
+
+				if (!enable)
+				{
+					const u32 frame_seq = GSProbeTap::SetRingConfig(false, 0, false, nullptr);
+					ClearRingRamConfig();
+					AppendProbeValue<u8>(reply, 0);
+					AppendProbeValue(reply, frame_seq);
+					AppendProbeValue<u16>(reply, 0);
+					AppendProbeValue<u16>(reply, 0);
+					return true;
+				}
+
+				if (capacity == 0 || capacity > 240)
+					return false;
+
+				{
+					const std::lock_guard lock(s_ring_ram_mutex);
+					s_ring_ram_ranges = std::move(ranges);
+					s_ring_ram_latest_cycle = cpuRegs.cycle;
+					s_ring_ram_latest_blob.clear();
+					for (const RingRamRange& r : s_ring_ram_ranges)
+					{
+						for (u16 i = 0; i < r.size; ++i)
+							s_ring_ram_latest_blob.push_back(vtlb_memRead<mem8_t>(r.ee_addr + i));
+					}
+					s_ring_ram_active.store(true, std::memory_order_release);
+				}
+
+				const u32 frame_seq = GSProbeTap::SetRingConfig(true, capacity, skip_empty, &SnapshotLatestRingRam);
+				AppendProbeValue<u8>(reply, 1);
+				AppendProbeValue(reply, frame_seq);
+				AppendProbeValue(reply, capacity);
+				AppendProbeValue(reply, total_bytes);
+				return true;
+			}
+			case ProbeOpcode::ReadGSPrimRingFrame:
+			{
+				if (!args.empty())
+					return false;
+				GSProbeTap::RingPopResult popped = GSProbeTap::PopRingFrame();
+				const GSProbeTap::FrameSnapshot& snap = popped.frame;
+				const size_t header_pos = reply.size();
+				AppendProbeValue<u16>(reply, 2);
+				AppendProbeValue(reply, popped.has_frame ? snap.frame_seq : 0u);
+				AppendProbeValue(reply, popped.has_frame ? snap.gs_vsync_count : 0u);
+				AppendProbeValue(reply, popped.has_frame ? snap.disp_w : static_cast<u16>(0));
+				AppendProbeValue(reply, popped.has_frame ? snap.disp_h : static_cast<u16>(0));
+				AppendProbeValue(reply, popped.has_frame ? snap.fb_bp : 0u);
+				AppendProbeValue(reply, popped.has_frame ? snap.total_prims : 0u);
+				AppendProbeValue<u32>(reply, 0); // returned_prims (patched below)
+				AppendProbeValue(reply, popped.has_frame ? snap.dropped_prims : 0u);
+				AppendProbeValue(reply, popped.has_frame ? snap.head_evicted_prims : 0u);
+
+				u32 returned_prims = 0;
+				u32 dropped_prims = popped.has_frame ? snap.dropped_prims : 0u;
+				u32 head_evicted_prims = popped.has_frame ? snap.head_evicted_prims : 0u;
+				const size_t ram_len = (popped.has_frame && snap.ram_blob.size() <= 65535) ? snap.ram_blob.size() : 0u;
+				const size_t trailer_bytes = 4 + 4 + 8 + 2 + ram_len;
+				const size_t budget = (MAX_IPC_RETURN_SIZE > 1024 + trailer_bytes) ? (MAX_IPC_RETURN_SIZE - 1024 - trailer_bytes) : 0u;
+
+				if (popped.has_frame)
+				{
+					const bool keep_tail = (snap.flags & GSProbeTap::FLAG_KEEP_TAIL) != 0;
+					size_t start_idx = 0;
+					if (keep_tail)
+					{
+						const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
+						size_t used = 0;
+						start_idx = snap.prims.size();
+						for (size_t i = snap.prims.size(); i > 0; --i)
+						{
+							const GSProbeTap::PrimRecord& rec = snap.prims[i - 1];
+							if (rec.vertices.size() > 65535)
+							{
+								start_idx = i - 1;
+								continue;
+							}
+							const size_t rec_bytes = 80 + rec.vertices.size() * 24;
+							if (used + rec_bytes > avail)
+								break;
+							used += rec_bytes;
+							start_idx = i - 1;
+						}
+						head_evicted_prims += static_cast<u32>(start_idx);
+						reply.reserve(reply.size() + used + trailer_bytes);
+					}
+
+					for (size_t i = start_idx; i < snap.prims.size(); ++i)
+					{
+						const GSProbeTap::PrimRecord& rec = snap.prims[i];
+						if (rec.vertices.size() > 65535)
+						{
+							dropped_prims++;
+							continue;
+						}
+						const size_t rec_bytes = 80 + rec.vertices.size() * 24;
+						if (reply.size() + rec_bytes > budget)
+						{
+							dropped_prims += static_cast<u32>(snap.prims.size() - i);
+							break;
+						}
+						AppendProbeValue(reply, rec.draw_order);
+						AppendProbeValue(reply, rec.prim_type);
+						AppendProbeValue(reply, rec.prim_flags);
+						AppendProbeValue<u16>(reply, static_cast<u16>(rec.vertices.size()));
+						AppendProbeValue(reply, rec.tex0);
+						AppendProbeValue(reply, rec.clamp);
+						AppendProbeValue(reply, rec.alpha);
+						AppendProbeValue(reply, rec.test);
+						AppendProbeValue(reply, rec.frame);
+						AppendProbeValue(reply, rec.zbuf);
+						AppendProbeValue(reply, rec.scissor);
+						AppendProbeValue(reply, rec.tex1);
+						AppendProbeValue(reply, rec.xyoffset_x);
+						AppendProbeValue(reply, rec.xyoffset_y);
+						for (const GSProbeTap::Vertex& v : rec.vertices)
+						{
+							AppendProbeValue(reply, v.x);
+							AppendProbeValue(reply, v.y);
+							AppendProbeValue(reply, v.z);
+							AppendProbeValue(reply, v.u);
+							AppendProbeValue(reply, v.v);
+							AppendProbeValue(reply, v.r);
+							AppendProbeValue(reply, v.g);
+							AppendProbeValue(reply, v.b);
+							AppendProbeValue(reply, v.a);
+						}
+						returned_prims++;
+					}
+				}
+				std::memcpy(reply.data() + header_pos + 22, &returned_prims, sizeof(u32));
+				std::memcpy(reply.data() + header_pos + 26, &dropped_prims, sizeof(u32));
+				std::memcpy(reply.data() + header_pos + 30, &head_evicted_prims, sizeof(u32));
+
+				AppendProbeValue(reply, popped.buffered_remaining);
+				AppendProbeValue(reply, popped.ring_dropped_frames);
+				AppendProbeValue<u64>(reply, popped.has_frame ? snap.ee_cycle : 0ULL);
+				AppendProbeValue<u16>(reply, static_cast<u16>(ram_len));
+				if (ram_len > 0)
+					reply.insert(reply.end(), snap.ram_blob.begin(), snap.ram_blob.begin() + static_cast<ptrdiff_t>(ram_len));
+				return true;
+			}
+			case ProbeOpcode::SaveRamSnapshot:
+			{
+				if (args.size() != 1 || args[0] >= kMaxRamSnapshotSlots)
+					return false;
+				const u8 slot_id = args[0];
+				{
+					const std::lock_guard lock(s_ram_snapshots_mutex);
+					if (!s_ram_snapshots[slot_id])
+					{
+						size_t active = 0;
+						for (const auto& s : s_ram_snapshots)
+							if (s) ++active;
+						if (active >= kMaxActiveRamSnapshots)
+							return false;
+					}
+				}
+				Error err;
+				std::unique_ptr<ArchiveEntryList> elist = SaveState_DownloadState(&err);
+				if (!elist)
+					return false;
+				size_t used_size = 0;
+				for (size_t i = 0; i < elist->GetLength(); ++i)
+				{
+					const ArchiveEntry& e = (*elist)[static_cast<uint>(i)];
+					used_size = std::max(used_size, static_cast<size_t>(e.GetDataIndex()) + static_cast<size_t>(e.GetDataSize()));
+				}
+				if (used_size > 0 && used_size < elist->GetBuffer().size())
+				{
+					elist->GetBuffer().resize(used_size);
+					elist->GetBuffer().shrink_to_fit();
+				}
+				const u32 byte_size = static_cast<u32>(elist->GetBuffer().size());
+				{
+					const std::lock_guard lock(s_ram_snapshots_mutex);
+					s_ram_snapshots[slot_id] = std::move(elist);
+				}
+				AppendProbeValue<u8>(reply, slot_id);
+				AppendProbeValue<u32>(reply, byte_size);
+				return true;
+			}
+			case ProbeOpcode::LoadRamSnapshot:
+			{
+				if (args.size() != 1 || args[0] >= kMaxRamSnapshotSlots)
+					return false;
+				const u8 slot_id = args[0];
+				const ArchiveEntryList* src = nullptr;
+				u32 byte_size = 0;
+				{
+					const std::lock_guard lock(s_ram_snapshots_mutex);
+					if (!s_ram_snapshots[slot_id])
+						return false;
+					src = s_ram_snapshots[slot_id].get();
+					byte_size = static_cast<u32>(src->GetBuffer().size());
+				}
+				Error err;
+				if (!SaveState_LoadFromBuffer(*src, &err))
+					return false;
+				BumpSessionEpoch();
+				NotifyProbeWatchDiscontinuity();
+				AppendProbeValue<u8>(reply, slot_id);
+				AppendProbeValue<u32>(reply, byte_size);
+				return true;
+			}
+			case ProbeOpcode::ClearRamSnapshots:
+			{
+				u8 cleared = 0;
+				if (args.empty())
+				{
+					cleared = ClearAllRamSnapshots();
+				}
+				else if (args.size() == 1 && args[0] < kMaxRamSnapshotSlots)
+				{
+					const std::lock_guard lock(s_ram_snapshots_mutex);
+					if (s_ram_snapshots[args[0]])
+					{
+						s_ram_snapshots[args[0]].reset();
+						cleared = 1;
+					}
+				}
+				else
+				{
+					return false;
+				}
+				AppendProbeValue<u8>(reply, cleared);
+				return true;
+			}
 		}
 		return false;
 	}
@@ -1856,12 +2172,13 @@ namespace PINEServer
 			std::vector<u8> reply(5);
 			constexpr u32 kProtocolVersion = 1;
 			constexpr u8 kMinOpcode = static_cast<u8>(ProbeOpcode::ReadIOP32);
-			constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ResetHwWatchpoints);
+			constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ClearRamSnapshots);
 			constexpr u64 kOpcodeMask = (1ULL << (kMaxOpcode - kMinOpcode + 1)) - 1ULL;
 			constexpr u64 kFeatureFlags =
 				CAP_SPU2_TAP | CAP_GS_TAP | CAP_PAD_SCHEDULE |
 				CAP_OVERLAY_CONTROLS | CAP_SET_PAUSED | CAP_COMMON_CLOCK | CAP_MEMORY_WATCH |
-				CAP_VOICE_EVENTS_CURSOR | CAP_MIX_TRACE_EPOCH | CAP_EXEC_TAP | CAP_HW_WATCHPOINT;
+				CAP_VOICE_EVENTS_CURSOR | CAP_MIX_TRACE_EPOCH | CAP_EXEC_TAP | CAP_HW_WATCHPOINT |
+				CAP_GS_PRIM_RING | CAP_RAM_SNAPSHOT;
 			AppendProbeValue<u32>(reply, kProtocolVersion);
 			AppendProbeValue<u8>(reply, kMinOpcode);
 			AppendProbeValue<u8>(reply, kMaxOpcode);
@@ -1884,7 +2201,7 @@ namespace PINEServer
 			return {static_cast<int>(size), std::move(reply)};
 		}
 
-		const size_t max_cmd_size = (op == ProbeOpcode::SetPadSchedule) ? 1024 : 32;
+		const size_t max_cmd_size = (op == ProbeOpcode::SetPadSchedule) ? 1024 : (op == ProbeOpcode::SetGSPrimRing ? 128 : 32);
 		if (command.size() > max_cmd_size || !VMManager::HasValidVM())
 			return {5, MakeFailIPC(s_ret_buffer)};
 
@@ -1909,7 +2226,8 @@ namespace PINEServer
 
 		// The emulation thread may be stopping PINE and waiting to join this thread.
 		std::unique_lock lock(request->mutex);
-		const auto wait_ms = (op == ProbeOpcode::CaptureGSFrame) ? std::chrono::milliseconds(3000) : std::chrono::milliseconds(2500);
+		const auto wait_ms = (op == ProbeOpcode::SaveRamSnapshot || op == ProbeOpcode::LoadRamSnapshot) ? std::chrono::milliseconds(5000) :
+			((op == ProbeOpcode::CaptureGSFrame) ? std::chrono::milliseconds(3000) : std::chrono::milliseconds(2500));
 		if (!request->completed.wait_for(lock, wait_ms, [&request] { return request->done; }))
 		{
 			request->cancelled = true;
@@ -1939,6 +2257,9 @@ void PINEServer::MainLoop()
 		{
 			ProbeOverlayUI::Clear();
 			GSProbeTap::SetConfig(false, 0x7F, 0, 1024);
+			GSProbeTap::SetRingConfig(false, 0, false, nullptr);
+			ClearRingRamConfig();
+			ClearAllRamSnapshots();
 			ResetProbeWatches(true);
 			Host::RunOnCPUThread([] {
 				SPU2::ResetProbe();
@@ -2000,7 +2321,7 @@ void PINEServer::ClientLoop(bool& used_probe)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::ResetHwWatchpoints))
+				command.front() <= static_cast<u8>(ProbeOpcode::ClearRamSnapshots))
 			{
 				const auto op = static_cast<ProbeOpcode>(command.front());
 				if (op != ProbeOpcode::GetProbeCapabilities && op != ProbeOpcode::ReadEmulationClock)

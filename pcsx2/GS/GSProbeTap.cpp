@@ -6,6 +6,7 @@
 #include "GS/Renderers/Common/GSVertex.h"
 
 #include <algorithm>
+#include <deque>
 #include <mutex>
 
 namespace GSProbeTap
@@ -36,6 +37,13 @@ namespace GSProbeTap
 
 		FrameSnapshot s_building;
 		FrameSnapshot s_committed;
+
+		bool s_ring_enabled = false;
+		u16 s_ring_capacity = 0;
+		bool s_ring_skip_empty = false;
+		u32 s_ring_dropped_frames = 0;
+		RamSampleCallback s_ring_ram_cb = nullptr;
+		std::deque<FrameSnapshot> s_ring_frames;
 
 		Vertex ConvertVertex(const GSVertex& v, const GSState& state, bool is_sprite_first, const GSVertex* sprite_second)
 		{
@@ -119,6 +127,35 @@ namespace GSProbeTap
 		s_config_state.store(PackConfigState(next_gen, PackConfig(eff_mask, flags, eff_max)), std::memory_order_release);
 		s_committed = FrameSnapshot{};
 		s_enabled.store(true, std::memory_order_release);
+		return s_frame_seq;
+	}
+
+	u32 SetRingConfig(bool enable, u16 capacity, bool skip_empty, RamSampleCallback ram_cb)
+	{
+		std::lock_guard lock(s_mutex);
+		s_ring_frames.clear();
+		s_ring_dropped_frames = 0;
+		if (!enable)
+		{
+			s_ring_enabled = false;
+			s_ring_capacity = 0;
+			s_ring_skip_empty = false;
+			s_ring_ram_cb = nullptr;
+			return s_frame_seq;
+		}
+		const u16 eff_cap = std::clamp<u16>(capacity ? capacity : 60, 1, 240);
+		s_ring_enabled = true;
+		s_ring_capacity = eff_cap;
+		s_ring_skip_empty = skip_empty;
+		s_ring_ram_cb = ram_cb;
+		// Ensure primary tap is enabled so RecordFlush captures primitives.
+		if (!s_enabled.load(std::memory_order_relaxed))
+		{
+			const u64 prev_state = s_config_state.load(std::memory_order_relaxed);
+			const u32 next_gen = static_cast<u32>(prev_state >> 32) + 1u;
+			s_config_state.store(PackConfigState(next_gen, PackConfig(0x7F, 0, DEFAULT_MAX_PRIMS)), std::memory_order_release);
+			s_enabled.store(true, std::memory_order_release);
+		}
 		return s_frame_seq;
 	}
 
@@ -265,7 +302,12 @@ namespace GSProbeTap
 			return;
 		}
 
-		if (idle_frame || s_building.total_prims == 0)
+		if (s_ring_enabled && s_ring_skip_empty && (idle_frame || s_building.total_prims == 0))
+		{
+			reset_building();
+			return;
+		}
+		if (!s_ring_enabled && (idle_frame || s_building.total_prims == 0))
 		{
 			reset_building();
 			return;
@@ -278,6 +320,17 @@ namespace GSProbeTap
 		s_building.gs_vsync_count = gs_vsync_count;
 		s_building.flags = static_cast<u8>((static_cast<u32>(cfg_state) >> 8) & 0xFFu);
 		s_building.frame_seq = ++s_frame_seq;
+		if (s_ring_enabled)
+		{
+			if (s_ring_ram_cb)
+				s_ring_ram_cb(s_building.ee_cycle, s_building.ram_blob);
+			if (s_ring_frames.size() >= s_ring_capacity)
+			{
+				s_ring_frames.pop_front();
+				s_ring_dropped_frames++;
+			}
+			s_ring_frames.push_back(s_building);
+		}
 		std::swap(s_committed, s_building);
 		reset_building();
 	}
@@ -286,5 +339,20 @@ namespace GSProbeTap
 	{
 		std::lock_guard lock(s_mutex);
 		out = s_committed;
+	}
+
+	RingPopResult PopRingFrame()
+	{
+		std::lock_guard lock(s_mutex);
+		RingPopResult res;
+		res.ring_dropped_frames = s_ring_dropped_frames;
+		if (!s_ring_frames.empty())
+		{
+			res.has_frame = true;
+			res.frame = std::move(s_ring_frames.front());
+			s_ring_frames.pop_front();
+		}
+		res.buffered_remaining = static_cast<u32>(s_ring_frames.size());
+		return res;
 	}
 } // namespace GSProbeTap

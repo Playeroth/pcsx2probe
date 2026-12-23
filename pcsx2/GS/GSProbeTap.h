@@ -60,8 +60,20 @@ namespace GSProbeTap
 		u32 dropped_prims = 0;
 		u32 head_evicted_prims = 0;
 		u8 flags = 0;
+		u64 ee_cycle = 0;
+		std::vector<u8> ram_blob;
 		std::vector<PrimRecord> prims;
 	};
+
+	struct RingPopResult
+	{
+		bool has_frame = false;
+		FrameSnapshot frame;
+		u32 buffered_remaining = 0;
+		u32 ring_dropped_frames = 0;
+	};
+
+	using RamSampleCallback = void (*)(u64& out_ee_cycle, std::vector<u8>& out_ram_blob);
 
 	extern std::atomic<bool> s_enabled;
 
@@ -71,7 +83,9 @@ namespace GSProbeTap
 	}
 
 	u32 SetConfig(bool enable, u8 prim_mask, u8 flags, u16 max_prims);
+	u32 SetRingConfig(bool enable, u16 capacity, bool skip_empty, RamSampleCallback ram_cb = nullptr);
 	void RecordFlush(const GSState& state, const void* vertices, const u16* indices, u32 index_count);
 	void OnVSync(const GSPrivRegSet* regs, u32 gs_vsync_count, bool idle_frame);
 	void ReadLatestFrame(FrameSnapshot& out);
+	RingPopResult PopRingFrame();
 } // namespace GSProbeTap

@@ -56,6 +56,11 @@ namespace PINEServer
 		SetHwWatchpoint = 0xa3,
 		ReadHwWatchEvents = 0xa4,
 		ResetHwWatchpoints = 0xa5,
+		SetGSPrimRing = 0xa6,
+		ReadGSPrimRingFrame = 0xa7,
+		SaveRamSnapshot = 0xa8,
+		LoadRamSnapshot = 0xa9,
+		ClearRamSnapshots = 0xaa,
 	};
 
 	enum ProbeFeatureFlag : u64
@@ -71,6 +76,8 @@ namespace PINEServer
 		CAP_MIX_TRACE_EPOCH = 1ULL << 8,
 		CAP_EXEC_TAP = 1ULL << 9,
 		CAP_HW_WATCHPOINT = 1ULL << 10,
+		CAP_GS_PRIM_RING = 1ULL << 11,
+		CAP_RAM_SNAPSHOT = 1ULL << 12,
 	};
 
 	u64 BumpSessionEpoch();

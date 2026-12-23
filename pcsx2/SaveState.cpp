@@ -357,6 +357,38 @@ static int SysState_MTGSFreeze(FreezeAction mode, freezeData* fP)
 static constexpr SysState_Component SPU2_{ "SPU2", SPU2freeze };
 static constexpr SysState_Component GS{ "GS", SysState_MTGSFreeze };
 
+static bool SysState_ComponentFreezeInMem(const u8* buf, size_t size, SysState_Component comp)
+{
+	freezeData fP = { 0, nullptr };
+	if (comp.freeze(FreezeAction::Size, &fP) != 0)
+		fP.size = 0;
+
+	if (fP.size > 0)
+	{
+		if (size < static_cast<size_t>(fP.size))
+		{
+			Console.Error(fmt::format("* {}: In-memory state buffer too small ({} < {})", comp.name, size, fP.size));
+			return false;
+		}
+		fP.data = const_cast<u8*>(buf);
+	}
+
+	if (comp.freeze(FreezeAction::Load, &fP) != 0)
+	{
+		Console.Error(fmt::format("* {}: Failed to load freeze data", comp.name));
+		return false;
+	}
+
+	return true;
+}
+
+static bool SysState_ComponentFreezeInNewMem(const u8* buf, size_t size, const char* name, bool(*do_state_func)(StateWrapper&))
+{
+	StateWrapper::ReadOnlyMemoryStream stream(size > 0 ? buf : nullptr, size);
+	StateWrapper sw(&stream, StateWrapper::Mode::Read, g_SaveVersion);
+	return do_state_func(sw);
+}
+
 static bool SysState_ComponentFreezeIn(zip_file_t* zf, SysState_Component comp)
 {
 	if (!zf)
@@ -467,6 +499,7 @@ public:
 
 	virtual const char* GetFilename() const = 0;
 	virtual bool FreezeIn(zip_file_t* zf) const = 0;
+	virtual bool FreezeInMem(const u8* buf, size_t size) const = 0;
 	virtual bool FreezeOut(SaveStateBase& writer) const = 0;
 	virtual bool IsRequired() const = 0;
 };
@@ -479,6 +512,7 @@ protected:
 
 public:
 	virtual bool FreezeIn(zip_file_t* zf) const;
+	virtual bool FreezeInMem(const u8* buf, size_t size) const;
 	virtual bool FreezeOut(SaveStateBase& writer) const;
 	virtual bool IsRequired() const { return true; }
 
@@ -486,6 +520,15 @@ protected:
 	virtual u8* GetDataPtr() const = 0;
 	virtual u32 GetDataSize() const = 0;
 };
+
+bool MemorySavestateEntry::FreezeInMem(const u8* buf, size_t size) const
+{
+	const u32 expectedSize = GetDataSize();
+	if (size < expectedSize || !buf)
+		return false;
+	std::memcpy(GetDataPtr(), buf, expectedSize);
+	return true;
+}
 
 bool MemorySavestateEntry::FreezeIn(zip_file_t* zf) const
 {
@@ -617,6 +660,7 @@ public:
 
 	const char* GetFilename() const override { return "SPU2.bin"; }
 	bool FreezeIn(zip_file_t* zf) const override { return SysState_ComponentFreezeIn(zf, SPU2_); }
+	bool FreezeInMem(const u8* buf, size_t size) const override { return SysState_ComponentFreezeInMem(buf, size, SPU2_); }
 	bool FreezeOut(SaveStateBase& writer) const override { return SysState_ComponentFreezeOut(writer, SPU2_); }
 	bool IsRequired() const override { return true; }
 };
@@ -628,6 +672,7 @@ public:
 
 	const char* GetFilename() const override { return "USB.bin"; }
 	bool FreezeIn(zip_file_t* zf) const override { return SysState_ComponentFreezeInNew(zf, "USB", &USB::DoState); }
+	bool FreezeInMem(const u8* buf, size_t size) const override { return SysState_ComponentFreezeInNewMem(buf, size, "USB", &USB::DoState); }
 	bool FreezeOut(SaveStateBase& writer) const override { return SysState_ComponentFreezeOutNew(writer, "USB", 16 * 1024, &USB::DoState); }
 	bool IsRequired() const override { return false; }
 };
@@ -639,6 +684,7 @@ public:
 
 	const char* GetFilename() const override { return "PAD.bin"; }
 	bool FreezeIn(zip_file_t* zf) const override { return SysState_ComponentFreezeInNew(zf, "PAD", &Pad::Freeze); }
+	bool FreezeInMem(const u8* buf, size_t size) const override { return SysState_ComponentFreezeInNewMem(buf, size, "PAD", &Pad::Freeze); }
 	bool FreezeOut(SaveStateBase& writer) const override { return SysState_ComponentFreezeOutNew(writer, "PAD", 16 * 1024, &Pad::Freeze); }
 	bool IsRequired() const override { return true; }
 };
@@ -650,6 +696,7 @@ public:
 
 	const char* GetFilename() const { return "GS.bin"; }
 	bool FreezeIn(zip_file_t* zf) const { return SysState_ComponentFreezeIn(zf, GS); }
+	bool FreezeInMem(const u8* buf, size_t size) const override { return SysState_ComponentFreezeInMem(buf, size, GS); }
 	bool FreezeOut(SaveStateBase& writer) const { return SysState_ComponentFreezeOut(writer, GS); }
 	bool IsRequired() const { return true; }
 };
@@ -673,6 +720,14 @@ class SaveStateEntry_Achievements final : public BaseSavestateEntry
 		else
 			Achievements::LoadState(std::span<const u8>());
 
+		return true;
+	}
+
+	bool FreezeInMem(const u8* buf, size_t size) const override
+	{
+		if (!Achievements::IsActive())
+			return true;
+		Achievements::LoadState(size > 0 && buf ? std::span<const u8>(buf, size) : std::span<const u8>());
 		return true;
 	}
 
@@ -1224,6 +1279,78 @@ bool SaveState_UnzipFromDisk(const std::string& filename, Error* error)
 
 		auto zff = zip_fopen_index_managed(zf.get(), entryIndices[i], 0);
 		if (!zff || !SavestateEntries[i]->FreezeIn(zff.get()))
+		{
+			Error::SetString(error, fmt::format("Save state corruption in {}.", SavestateEntries[i]->GetFilename()));
+			VMManager::Reset();
+			return false;
+		}
+	}
+
+	PostLoadPrep();
+	return true;
+}
+
+bool SaveState_LoadFromBuffer(const ArchiveEntryList& src, Error* error)
+{
+	const auto& buf = src.GetBuffer();
+	auto find_entry = [&src](const char* name) -> const ArchiveEntry* {
+		for (size_t i = 0; i < src.GetLength(); ++i)
+		{
+			if (const_cast<ArchiveEntryList&>(src)[static_cast<uint>(i)].GetFilename() == name)
+				return &const_cast<ArchiveEntryList&>(src)[static_cast<uint>(i)];
+		}
+		return nullptr;
+	};
+
+	const ArchiveEntry* internal_entry = find_entry(EntryFilename_InternalStructures);
+	if (!internal_entry)
+	{
+		Error::SetString(error, "Missing internal structures in memory snapshot.");
+		return false;
+	}
+
+	for (u32 i = 0; i < std::size(SavestateEntries); ++i)
+	{
+		if (SavestateEntries[i]->IsRequired() && !find_entry(SavestateEntries[i]->GetFilename()))
+		{
+			Error::SetString(error, fmt::format("Missing required entry {} in memory snapshot.", SavestateEntries[i]->GetFilename()));
+			return false;
+		}
+	}
+
+	PreLoadPrep();
+
+	{
+		const size_t start = internal_entry->GetDataIndex();
+		const size_t sz = internal_entry->GetDataSize();
+		if (start + sz > buf.size())
+		{
+			Error::SetString(error, "Corrupt internal structures bounds in memory snapshot.");
+			VMManager::Reset();
+			return false;
+		}
+		std::vector<u8> slice(buf.begin() + static_cast<ptrdiff_t>(start), buf.begin() + static_cast<ptrdiff_t>(start + sz));
+		memLoadingState state(slice);
+		if (!state.FreezeBios() || !state.FreezeInternals(error))
+		{
+			if (error && !error->IsValid())
+				Error::SetString(error, "Save state corruption in internal structures.");
+			VMManager::Reset();
+			return false;
+		}
+	}
+
+	for (u32 i = 0; i < std::size(SavestateEntries); ++i)
+	{
+		const ArchiveEntry* entry = find_entry(SavestateEntries[i]->GetFilename());
+		if (!entry)
+		{
+			SavestateEntries[i]->FreezeIn(nullptr);
+			continue;
+		}
+		const size_t start = entry->GetDataIndex();
+		const size_t sz = entry->GetDataSize();
+		if (start + sz > buf.size() || !SavestateEntries[i]->FreezeInMem(buf.data() + start, sz))
 		{
 			Error::SetString(error, fmt::format("Save state corruption in {}.", SavestateEntries[i]->GetFilename()));
 			VMManager::Reset();
