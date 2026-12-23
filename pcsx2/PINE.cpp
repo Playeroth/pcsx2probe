@@ -301,7 +301,7 @@ namespace PINEServer
 	static constexpr u8 kMaxRamSnapshotSlots = 32;
 	static constexpr size_t kMaxActiveRamSnapshots = 16;
 	static std::mutex s_ram_snapshots_mutex;
-	static std::array<std::unique_ptr<ArchiveEntryList>, kMaxRamSnapshotSlots> s_ram_snapshots;
+	static std::array<std::shared_ptr<ArchiveEntryList>, kMaxRamSnapshotSlots> s_ram_snapshots;
 
 	static u8 ClearAllRamSnapshots()
 	{
@@ -1891,7 +1891,7 @@ namespace PINEServer
 					}
 				}
 				Error err;
-				std::unique_ptr<ArchiveEntryList> elist = SaveState_DownloadState(&err);
+				std::shared_ptr<ArchiveEntryList> elist = SaveState_DownloadState(&err);
 				if (!elist)
 					return false;
 				size_t used_size = 0;
@@ -1919,13 +1919,13 @@ namespace PINEServer
 				if (args.size() != 1 || args[0] >= kMaxRamSnapshotSlots)
 					return false;
 				const u8 slot_id = args[0];
-				const ArchiveEntryList* src = nullptr;
+				std::shared_ptr<ArchiveEntryList> src;
 				u32 byte_size = 0;
 				{
 					const std::lock_guard lock(s_ram_snapshots_mutex);
 					if (!s_ram_snapshots[slot_id])
 						return false;
-					src = s_ram_snapshots[slot_id].get();
+					src = s_ram_snapshots[slot_id];
 					byte_size = static_cast<u32>(src->GetBuffer().size());
 				}
 				Error err;
@@ -2372,6 +2372,9 @@ void PINEServer::Deinitialize()
 
 	if (s_thread.joinable())
 		s_thread.join();
+
+	ClearRingRamConfig();
+	ClearAllRamSnapshots();
 }
 
 PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8>& ret_buffer, u32 buf_size)

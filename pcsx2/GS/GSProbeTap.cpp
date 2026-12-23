@@ -289,6 +289,8 @@ namespace GSProbeTap
 			s_building.dropped_prims = 0;
 			s_building.head_evicted_prims = 0;
 			s_building.flags = 0;
+			s_building.ee_cycle = 0;
+			s_building.ram_blob.clear();
 			s_building.prims.clear();
 			s_ring_head = 0;
 		};
