@@ -126,3 +126,5 @@ CMakeSettings.json
 /out/
 /.cache/
 /tools/pine_probe/__pycache__
+/AGENTS.md
+/GEMINI.md
