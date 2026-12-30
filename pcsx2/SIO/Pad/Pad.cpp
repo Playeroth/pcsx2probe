@@ -654,6 +654,9 @@ bool Pad::Freeze(StateWrapper& sw)
 				return false;
 			}
 		}
+
+		if (!sw.HasError())
+			Pad::ResetAllProbePadStateOnDiscontinuity();
 	}
 	else
 	{

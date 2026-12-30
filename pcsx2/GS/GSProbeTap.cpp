@@ -159,6 +159,17 @@ namespace GSProbeTap
 		return s_frame_seq;
 	}
 
+	void OnStateDiscontinuity()
+	{
+		std::lock_guard lock(s_mutex);
+		const u64 prev_state = s_config_state.load(std::memory_order_relaxed);
+		const u32 next_gen = static_cast<u32>(prev_state >> 32) + 1u;
+		s_config_state.store(PackConfigState(next_gen, static_cast<u32>(prev_state)), std::memory_order_release);
+		s_committed = FrameSnapshot{};
+		s_ring_frames.clear();
+		s_ring_dropped_frames = 0;
+	}
+
 	void RecordFlush(const GSState& state, const void* vertices_ptr, const u16* indices, u32 index_count)
 	{
 		if (!IsEnabled() || !vertices_ptr || !indices || index_count == 0)

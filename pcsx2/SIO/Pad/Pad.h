@@ -137,5 +137,7 @@ namespace Pad
 	bool ReadProbePadEvents(u8 unifiedSlot, ProbePadEventsResult& out_result);
 	u64 GetProbePadCompletedPolls(u8 unifiedSlot);
 	void ResetProbePadOverride(u8 unifiedSlot);
+	void ClearProbePadHistory(u8 unifiedSlot);
 	void ResetAllProbePadOverrides();
+	void ResetAllProbePadStateOnDiscontinuity();
 }; // namespace Pad

@@ -11,6 +11,7 @@
 #include "R5900OpcodeTables.h"
 #include "SIO/Pad/Pad.h"
 #include "VMManager.h"
+#include "VU.h"
 
 #include <algorithm>
 #include <array>
@@ -92,7 +93,7 @@ namespace ProbeEETrace
 
 		inline bool IsSafeRamOrScratchpadRange(u32 std_addr, u32 size)
 		{
-			if (size == 0 || std_addr > 0xFFFFFFFFu - size)
+			if (!eeMem || size == 0 || std_addr > 0xFFFFFFFFu - size)
 				return false;
 			const u32 end = std_addr + size;
 			// Main EE RAM (32 MB) or Scratchpad (16 KB)
@@ -276,81 +277,223 @@ namespace ProbeEETrace
 		if (!HasActiveHwWatchpoints())
 			return;
 
-		const u32 size = packed_size_write & 0xFFu;
+		const u32 raw_size = packed_size_write & 0xFFu;
 		const bool is_write = ((packed_size_write >> 8) & 1u) != 0;
-		const u32 access_end = (access_addr <= 0xFFFFFFFFu - size) ? (access_addr + size) : 0xFFFFFFFFu;
-
 		const u32 opcode_hi = (raw_op >> 26) & 0x3Fu;
 		const u32 rt = (raw_op >> 16) & 0x1Fu;
-		const bool is_fpu_store = is_write && (opcode_hi == 0x39u); // swc1
+
+		const bool is_fpu_store = is_write && (opcode_hi == 0x39u);  // SWC1
+		const bool is_cop2_store = is_write && (opcode_hi == 0x3Eu); // SQC2
+		const bool is_word_left = (opcode_hi == 0x2Au || opcode_hi == 0x22u);   // SWL / LWL
+		const bool is_word_right = (opcode_hi == 0x2Eu || opcode_hi == 0x26u);  // SWR / LWR
+		const bool is_dword_left = (opcode_hi == 0x2Cu || opcode_hi == 0x1Au);  // SDL / LDL
+		const bool is_dword_right = (opcode_hi == 0x2Du || opcode_hi == 0x1Bu); // SDR / LDR
+		const bool is_partial_store = is_write && (is_word_left || is_word_right || is_dword_left || is_dword_right);
+
+		u32 eff_addr = access_addr;
+		u32 eff_size = raw_size;
+		u32 mem_check_addr = access_addr;
+		u32 mem_check_size = raw_size;
+
+		if (is_word_left)
+		{
+			const u32 shift = access_addr & 3u;
+			eff_addr = access_addr & ~3u;
+			eff_size = shift + 1u;
+			mem_check_addr = eff_addr;
+			mem_check_size = 4u;
+		}
+		else if (is_word_right)
+		{
+			const u32 shift = access_addr & 3u;
+			eff_addr = access_addr;
+			eff_size = 4u - shift;
+			mem_check_addr = access_addr & ~3u;
+			mem_check_size = 4u;
+		}
+		else if (is_dword_left)
+		{
+			const u32 shift = access_addr & 7u;
+			eff_addr = access_addr & ~7u;
+			eff_size = shift + 1u;
+			mem_check_addr = eff_addr;
+			mem_check_size = 8u;
+		}
+		else if (is_dword_right)
+		{
+			const u32 shift = access_addr & 7u;
+			eff_addr = access_addr;
+			eff_size = 8u - shift;
+			mem_check_addr = access_addr & ~7u;
+			mem_check_size = 8u;
+		}
+		else if (raw_size == 16u)
+		{
+			eff_addr = access_addr & ~0x0Fu;
+			eff_size = 16u;
+			mem_check_addr = eff_addr;
+			mem_check_size = 16u;
+		}
+
+		const u32 access_end = (eff_addr <= 0xFFFFFFFFu - eff_size) ? (eff_addr + eff_size) : 0xFFFFFFFFu;
+		const bool safe_ram = IsSafeRamOrScratchpadRange(mem_check_addr, mem_check_size);
+		const bool value_truncated = (eff_size > 4u);
 
 		u32 old_val = 0;
 		u32 new_val = 0;
-		bool value_changed = true;
-		const bool safe_ram = IsSafeRamOrScratchpadRange(access_addr, size);
+		bool value_changed = false;
 
-		if (safe_ram)
+		if (is_word_left)
 		{
-			if (size == 1)
-				old_val = memRead8(access_addr);
-			else if (size == 2)
-				old_val = memRead16(access_addr);
+			const u32 shift = access_addr & 3u;
+			const u32 mask = (eff_size == 4u) ? 0xFFFFFFFFu : ((1u << (eff_size * 8u)) - 1u);
+			old_val = safe_ram ? (memRead32(mem_check_addr) & mask) : 0u;
+			if (is_write)
+			{
+				new_val = cpuRegs.GPR.r[rt].UL[0] >> ((3u - shift) * 8u);
+				value_changed = !safe_ram || (old_val != new_val);
+			}
 			else
-				old_val = memRead32(access_addr);
+			{
+				new_val = old_val;
+			}
 		}
-
-		if (is_write)
+		else if (is_word_right)
 		{
-			if (is_fpu_store)
+			const u32 shift = access_addr & 3u;
+			const u32 mask = (eff_size == 4u) ? 0xFFFFFFFFu : ((1u << (eff_size * 8u)) - 1u);
+			old_val = safe_ram ? ((memRead32(mem_check_addr) >> (shift * 8u)) & mask) : 0u;
+			if (is_write)
 			{
-				new_val = fpuRegs.fpr[rt].UL;
+				new_val = cpuRegs.GPR.r[rt].UL[0] & mask;
 				value_changed = !safe_ram || (old_val != new_val);
-			}
-			else if (size == 1)
-			{
-				new_val = cpuRegs.GPR.r[rt].UL[0] & 0xFFu;
-				value_changed = !safe_ram || (old_val != new_val);
-			}
-			else if (size == 2)
-			{
-				new_val = cpuRegs.GPR.r[rt].UL[0] & 0xFFFFu;
-				value_changed = !safe_ram || (old_val != new_val);
-			}
-			else if (size == 4)
-			{
-				new_val = cpuRegs.GPR.r[rt].UL[0];
-				value_changed = !safe_ram || (old_val != new_val);
-			}
-			else if (size == 8)
-			{
-				new_val = cpuRegs.GPR.r[rt].UL[0];
-				if (safe_ram)
-				{
-					const u64 old64 = memRead64(access_addr);
-					value_changed = (old64 != cpuRegs.GPR.r[rt].UD[0]);
-				}
-			}
-			else if (size == 16)
-			{
-				new_val = cpuRegs.GPR.r[rt].UL[0];
-				if (safe_ram)
-				{
-					const u64 old_lo = memRead64(access_addr);
-					const u64 old_hi = memRead64(access_addr + 8u);
-					value_changed = (old_lo != cpuRegs.GPR.r[rt].UD[0]) ||
-						(old_hi != cpuRegs.GPR.r[rt].UD[1]);
-				}
 			}
 			else
 			{
-				new_val = cpuRegs.GPR.r[rt].UL[0];
-				value_changed = !safe_ram || (old_val != new_val);
+				new_val = old_val;
+			}
+		}
+		else if (is_dword_left)
+		{
+			const u32 shift = access_addr & 7u;
+			const u64 mask64 = (eff_size == 8u) ? ~0ULL : ((1ULL << (eff_size * 8u)) - 1ULL);
+			const u64 old64 = safe_ram ? (memRead64(mem_check_addr) & mask64) : 0ULL;
+			old_val = static_cast<u32>(old64);
+			if (is_write)
+			{
+				const u64 new64 = cpuRegs.GPR.r[rt].UD[0] >> ((7u - shift) * 8u);
+				new_val = static_cast<u32>(new64);
+				value_changed = !safe_ram || (old64 != new64);
+			}
+			else
+			{
+				new_val = old_val;
+			}
+		}
+		else if (is_dword_right)
+		{
+			const u32 shift = access_addr & 7u;
+			const u64 mask64 = (eff_size == 8u) ? ~0ULL : ((1ULL << (eff_size * 8u)) - 1ULL);
+			const u64 old64 = safe_ram ? ((memRead64(mem_check_addr) >> (shift * 8u)) & mask64) : 0ULL;
+			old_val = static_cast<u32>(old64);
+			if (is_write)
+			{
+				const u64 new64 = cpuRegs.GPR.r[rt].UD[0] & mask64;
+				new_val = static_cast<u32>(new64);
+				value_changed = !safe_ram || (old64 != new64);
+			}
+			else
+			{
+				new_val = old_val;
 			}
 		}
 		else
 		{
-			new_val = old_val;
-			value_changed = false;
+			if (safe_ram)
+			{
+				if (eff_size == 1u)
+					old_val = memRead8(eff_addr);
+				else if (eff_size == 2u)
+					old_val = memRead16(eff_addr);
+				else
+					old_val = memRead32(eff_addr);
+			}
+
+			if (is_write)
+			{
+				if (is_fpu_store)
+				{
+					new_val = fpuRegs.fpr[rt].UL;
+					value_changed = !safe_ram || (old_val != new_val);
+				}
+				else if (is_cop2_store)
+				{
+					new_val = VU0.VF[rt].UL[0];
+					if (safe_ram)
+					{
+						const u64 old_lo = memRead64(eff_addr);
+						const u64 old_hi = memRead64(eff_addr + 8u);
+						value_changed = (old_lo != VU0.VF[rt].UD[0]) || (old_hi != VU0.VF[rt].UD[1]);
+					}
+					else
+					{
+						value_changed = true;
+					}
+				}
+				else if (eff_size == 1u)
+				{
+					new_val = cpuRegs.GPR.r[rt].UL[0] & 0xFFu;
+					value_changed = !safe_ram || (old_val != new_val);
+				}
+				else if (eff_size == 2u)
+				{
+					new_val = cpuRegs.GPR.r[rt].UL[0] & 0xFFFFu;
+					value_changed = !safe_ram || (old_val != new_val);
+				}
+				else if (eff_size == 4u)
+				{
+					new_val = cpuRegs.GPR.r[rt].UL[0];
+					value_changed = !safe_ram || (old_val != new_val);
+				}
+				else if (eff_size == 8u)
+				{
+					new_val = cpuRegs.GPR.r[rt].UL[0];
+					if (safe_ram)
+					{
+						const u64 old64 = memRead64(eff_addr);
+						value_changed = (old64 != cpuRegs.GPR.r[rt].UD[0]);
+					}
+					else
+					{
+						value_changed = true;
+					}
+				}
+				else if (eff_size == 16u)
+				{
+					new_val = cpuRegs.GPR.r[rt].UL[0];
+					if (safe_ram)
+					{
+						const u64 old_lo = memRead64(eff_addr);
+						const u64 old_hi = memRead64(eff_addr + 8u);
+						value_changed = (old_lo != cpuRegs.GPR.r[rt].UD[0]) ||
+							(old_hi != cpuRegs.GPR.r[rt].UD[1]);
+					}
+					else
+					{
+						value_changed = true;
+					}
+				}
+				else
+				{
+					new_val = cpuRegs.GPR.r[rt].UL[0];
+					value_changed = !safe_ram || (old_val != new_val);
+				}
+			}
+			else
+			{
+				new_val = old_val;
+				value_changed = false;
+			}
 		}
 
 		const u64 epoch = PINEServer::GetSessionEpoch();
@@ -366,7 +509,7 @@ namespace ProbeEETrace
 			HwWatchSlot& slot = s_hw.slots[i];
 			if (!slot.active)
 				continue;
-			if (!(access_addr < slot.std_end && slot.std_start < access_end))
+			if (!(eff_addr < slot.std_end && slot.std_start < access_end))
 				continue;
 
 			if (is_write)
@@ -397,14 +540,18 @@ namespace ProbeEETrace
 				ev.vsync_frame = vsync_frame;
 				ev.pad_poll_seq = pad_seq;
 				ev.watch_id = i;
-				ev.access_size = static_cast<u8>(size);
+				ev.access_size = static_cast<u8>(eff_size);
 				ev.access_flags = (is_write ? kAccessFlagIsWrite : 0u) |
 					(value_changed ? kAccessFlagValueChanged : 0u) |
-					(is_fpu_store ? kAccessFlagIsFpuStore : 0u);
+					(is_fpu_store ? kAccessFlagIsFpuStore : 0u) |
+					(is_cop2_store ? kAccessFlagIsCop2Store : 0u) |
+					(value_truncated ? kAccessFlagValueTruncated : 0u) |
+					(is_partial_store ? kAccessFlagPartialStore : 0u) |
+					(!safe_ram ? kAccessFlagMemoryUnreadable : 0u);
 				ev.reserved = 0;
 				ev.pc = inst_pc;
 				ev.ra = ra;
-				ev.access_addr = access_addr;
+				ev.access_addr = eff_addr;
 				ev.old_val = old_val;
 				ev.new_val = new_val;
 

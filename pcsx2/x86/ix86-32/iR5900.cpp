@@ -1694,7 +1694,7 @@ bool encodeProbeExecTap()
 	return true;
 }
 
-static void recProbeHwWatch(u32 op, u32 bits, bool store, u32 inst_pc)
+static void recProbeHwWatch(u32 op, u32 bits, bool store, bool is_partial_lr, u32 inst_pc)
 {
 	u32 min_start = 0, max_end = 0;
 	u8 cond_union = 0;
@@ -1714,11 +1714,14 @@ static void recProbeHwWatch(u32 op, u32 bits, bool store, u32 inst_pc)
 		xAND(ecx, ~0x0F);
 
 	xFastCall((void*)standardizeBreakpointAddress, ecx);
+	xMOV(r10d, eax); // Exact standardized address (unaligned for IS_LEFT/IS_RIGHT).
+	if (is_partial_lr)
+		xAND(eax, ~((bits / 8) - 1)); // Aligned word/dword box covers all partial bytes.
 	xMOV(ecx, eax);
 	xMOV(edx, eax);
 	xADD(edx, bits / 8);
 
-	// Unsigned bounding-box pre-check: access_addr < max_end && min_start < access_addr + size
+	// Unsigned bounding-box pre-check: box_start < max_end && min_start < box_end
 	xMOV(eax, max_end);
 	xCMP(ecx, eax);
 	xForwardJAE32 skip1;
@@ -1728,7 +1731,7 @@ static void recProbeHwWatch(u32 op, u32 bits, bool store, u32 inst_pc)
 	xForwardJAE32 skip2;
 
 	const u32 packed_size_write = (bits / 8) | (store ? (1u << 8) : 0u);
-	xMOV(arg1regd, ecx);
+	xMOV(arg1regd, r10d);
 	xMOV(arg2regd, inst_pc);
 	xMOV(arg3reg, packed_size_write);
 	xMOV(arg4reg, op);
@@ -1748,22 +1751,23 @@ bool encodeProbeHwWatch()
 	const u32 op = memRead32(inst_pc);
 	const OPCODE& opcode = GetInstruction(op);
 	const bool store = (opcode.flags & IS_STORE) != 0;
+	const bool is_partial_lr = (opcode.flags & (IS_LEFT | IS_RIGHT)) != 0;
 	switch (opcode.flags & MEMTYPE_MASK)
 	{
 		case MEMTYPE_BYTE:
-			recProbeHwWatch(op, 8, store, inst_pc);
+			recProbeHwWatch(op, 8, store, false, inst_pc);
 			break;
 		case MEMTYPE_HALF:
-			recProbeHwWatch(op, 16, store, inst_pc);
+			recProbeHwWatch(op, 16, store, false, inst_pc);
 			break;
 		case MEMTYPE_WORD:
-			recProbeHwWatch(op, 32, store, inst_pc);
+			recProbeHwWatch(op, 32, store, is_partial_lr, inst_pc);
 			break;
 		case MEMTYPE_DWORD:
-			recProbeHwWatch(op, 64, store, inst_pc);
+			recProbeHwWatch(op, 64, store, is_partial_lr, inst_pc);
 			break;
 		case MEMTYPE_QWORD:
-			recProbeHwWatch(op, 128, store, inst_pc);
+			recProbeHwWatch(op, 128, store, false, inst_pc);
 			break;
 	}
 	return true;

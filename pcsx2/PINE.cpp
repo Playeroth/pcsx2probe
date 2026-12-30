@@ -4,6 +4,7 @@
 #include "BuildVersion.h"
 #include "Common.h"
 #include "Counters.h"
+#include "DebugTools/Breakpoints.h"
 #include "IopMem.h"
 #include "Memory.h"
 #include "Host.h"
@@ -45,7 +46,7 @@
 #define safe_close_portable(a) \
 	do \
 	{ \
-		if ((a) >= 0) \
+		if ((a) != INVALID_SOCKET) \
 		{ \
 			closesocket((a)); \
 			(a) = INVALID_SOCKET; \
@@ -268,12 +269,6 @@ namespace PINEServer
 		}
 	}
 
-	struct RingRamRange
-	{
-		u32 ee_addr = 0;
-		u16 size = 0;
-	};
-
 	static constexpr u8 kMaxRingRamRanges = 8;
 	static constexpr u16 kMaxRingRamTotalBytes = 256;
 	static std::atomic<bool> s_ring_ram_active{false};
@@ -282,20 +277,64 @@ namespace PINEServer
 	static u64 s_ring_ram_latest_cycle = 0;
 	static std::vector<u8> s_ring_ram_latest_blob;
 
-	static void SnapshotLatestRingRam(u64& out_ee_cycle, std::vector<u8>& out_ram_blob)
+	void SnapshotLatestRingRam(u64& out_ee_cycle, std::vector<u8>& out_ram_blob)
 	{
 		const std::lock_guard lock(s_ring_ram_mutex);
 		out_ee_cycle = s_ring_ram_latest_cycle;
 		out_ram_blob = s_ring_ram_latest_blob;
 	}
 
-	static void ClearRingRamConfig()
+	bool ConfigureRingRam(std::span<const RingRamRange> ranges, bool sample_now)
+	{
+		if (ranges.size() > kMaxRingRamRanges)
+			return false;
+		u32 total_bytes = 0;
+		for (const RingRamRange& r : ranges)
+		{
+			total_bytes += r.size;
+			if (total_bytes > kMaxRingRamTotalBytes)
+				return false;
+		}
+		const std::lock_guard lock(s_ring_ram_mutex);
+		s_ring_ram_ranges.assign(ranges.begin(), ranges.end());
+		s_ring_ram_latest_cycle = 0;
+		s_ring_ram_latest_blob.clear();
+		if (sample_now && eeMem != nullptr)
+		{
+			s_ring_ram_latest_cycle = cpuRegs.cycle;
+			for (const RingRamRange& r : s_ring_ram_ranges)
+			{
+				for (u16 i = 0; i < r.size; ++i)
+					s_ring_ram_latest_blob.push_back(vtlb_memRead<mem8_t>(r.ee_addr + i));
+			}
+		}
+		s_ring_ram_active.store(true, std::memory_order_release);
+		return true;
+	}
+
+	void ClearRingRamConfig()
 	{
 		const std::lock_guard lock(s_ring_ram_mutex);
 		s_ring_ram_active.store(false, std::memory_order_release);
 		s_ring_ram_ranges.clear();
 		s_ring_ram_latest_cycle = 0;
 		s_ring_ram_latest_blob.clear();
+	}
+
+	static void RefreshOrClearRingRamAfterDiscontinuity()
+	{
+		const std::lock_guard lock(s_ring_ram_mutex);
+		s_ring_ram_latest_cycle = 0;
+		s_ring_ram_latest_blob.clear();
+		if (s_ring_ram_active.load(std::memory_order_acquire) && VMManager::HasValidVM() && eeMem != nullptr)
+		{
+			s_ring_ram_latest_cycle = cpuRegs.cycle;
+			for (const RingRamRange& r : s_ring_ram_ranges)
+			{
+				for (u16 i = 0; i < r.size; ++i)
+					s_ring_ram_latest_blob.push_back(vtlb_memRead<mem8_t>(r.ee_addr + i));
+			}
+		}
 	}
 
 	static constexpr u8 kMaxRamSnapshotSlots = 32;
@@ -703,13 +742,25 @@ void PINEServer::PollProbeWatches(u8 sample_point)
 
 void PINEServer::NotifyProbeWatchDiscontinuity()
 {
-	const std::lock_guard lock(s_watch_mutex);
-	for (ProbeWatchSlot& slot : s_watch_state.slots)
-		slot.active = false;
-	s_watch_state.active_count = 0;
-	s_watch_active.store(false, std::memory_order_release);
-	++s_watch_state.discontinuities;
+	{
+		const std::lock_guard lock(s_watch_mutex);
+		for (ProbeWatchSlot& slot : s_watch_state.slots)
+			slot.active = false;
+		s_watch_state.active_count = 0;
+		s_watch_active.store(false, std::memory_order_release);
+		++s_watch_state.discontinuities;
+	}
 	ProbeEETrace::NotifyDiscontinuity();
+	GSProbeTap::OnStateDiscontinuity();
+	RefreshOrClearRingRamAfterDiscontinuity();
+}
+
+void PINEServer::NotifyVMShutdown()
+{
+	ResetProbeWatches(true);
+	GSProbeTap::OnStateDiscontinuity();
+	ClearRingRamConfig();
+	Pad::ResetAllProbePadStateOnDiscontinuity();
 }
 
 void PINEServer::ResetProbeWatches(bool disarm_all)
@@ -900,7 +951,10 @@ namespace PINEServer
 					const u32 value = ReadProbeValue<u32>(args, 4);
 					if (!iopMemSafeWriteBytes(offset, &value, sizeof(value)))
 						return false;
-					psxCpu->Clear(offset, 1);
+					u32 clear_start = 0;
+					u32 clear_dwords = 0;
+					ComputeWriteIOPCodeClearRange(offset, clear_start, clear_dwords);
+					psxCpu->Clear(clear_start, clear_dwords);
 				}
 				return true;
 			}
@@ -1091,7 +1145,12 @@ namespace PINEServer
 				if (!vtlb_ramWrite<mem32_t>(address, value))
 					return false;
 				if (Cpu)
-					Cpu->Clear(address, 1);
+				{
+					u32 clear_start = 0;
+					u32 clear_dwords = 0;
+					ComputeWriteEECodeClearRange(address, clear_start, clear_dwords);
+					Cpu->Clear(clear_start, clear_dwords);
+				}
 				return true;
 			}
 			case ProbeOpcode::SetPadSchedule:
@@ -1747,18 +1806,8 @@ namespace PINEServer
 				if (capacity == 0 || capacity > 240)
 					return false;
 
-				{
-					const std::lock_guard lock(s_ring_ram_mutex);
-					s_ring_ram_ranges = std::move(ranges);
-					s_ring_ram_latest_cycle = cpuRegs.cycle;
-					s_ring_ram_latest_blob.clear();
-					for (const RingRamRange& r : s_ring_ram_ranges)
-					{
-						for (u16 i = 0; i < r.size; ++i)
-							s_ring_ram_latest_blob.push_back(vtlb_memRead<mem8_t>(r.ee_addr + i));
-					}
-					s_ring_ram_active.store(true, std::memory_order_release);
-				}
+				if (!ConfigureRingRam(ranges, true))
+					return false;
 
 				const u32 frame_seq = GSProbeTap::SetRingConfig(true, capacity, skip_empty, &SnapshotLatestRingRam);
 				AppendProbeValue<u8>(reply, 1);
@@ -1960,6 +2009,13 @@ namespace PINEServer
 				AppendProbeValue<u8>(reply, cleared);
 				return true;
 			}
+			case ProbeOpcode::ReadSPU2ProbeStatus:
+			{
+				if (!args.empty())
+					return false;
+				BuildSPU2ProbeStatusPayload(reply);
+				return true;
+			}
 		}
 		return false;
 	}
@@ -2159,6 +2215,82 @@ namespace PINEServer
 		return false;
 	}
 
+	bool ValidateFrameLength(u32 frame_length)
+	{
+		return frame_length >= 4u && frame_length <= static_cast<u32>(MAX_IPC_SIZE);
+	}
+
+	bool IsProbeOpcode(u8 opcode)
+	{
+		return opcode >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
+			opcode <= static_cast<u8>(ProbeOpcode::ReadSPU2ProbeStatus);
+	}
+
+	bool IsReadOnlyProbeOpcode(ProbeOpcode op)
+	{
+		return op == ProbeOpcode::GetProbeCapabilities ||
+			op == ProbeOpcode::ReadEmulationClock ||
+			op == ProbeOpcode::ReadSPU2ProbeStatus;
+	}
+
+	void ComputeWriteEECodeClearRange(u32 address, u32& out_start, u32& out_dwords)
+	{
+		const u32 std_addr = standardizeBreakpointAddress(address);
+		out_start = (std_addr >= 4u) ? (std_addr - 4u) : std_addr;
+		out_dwords = (std_addr >= 4u) ? 2u : 1u;
+	}
+
+	void ComputeWriteIOPCodeClearRange(u32 offset, u32& out_start, u32& out_dwords)
+	{
+		const u32 phys_offset = offset & 0x1FFFFFFFu;
+		out_start = (phys_offset >= 4u) ? (phys_offset - 4u) : phys_offset;
+		out_dwords = (phys_offset >= 4u) ? 2u : 1u;
+	}
+
+	void BuildProbeCapabilitiesPayload(std::vector<u8>& reply)
+	{
+		constexpr u32 kProtocolVersion = 1;
+		constexpr u8 kMinOpcode = static_cast<u8>(ProbeOpcode::ReadIOP32);
+		constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ReadSPU2ProbeStatus);
+		constexpr u64 kOpcodeMask = (1ULL << (kMaxOpcode - kMinOpcode + 1)) - 1ULL;
+		constexpr u64 kFeatureFlags =
+			CAP_SPU2_TAP | CAP_GS_TAP | CAP_PAD_SCHEDULE |
+			CAP_OVERLAY_CONTROLS | CAP_SET_PAUSED | CAP_COMMON_CLOCK | CAP_MEMORY_WATCH |
+			CAP_VOICE_EVENTS_CURSOR | CAP_MIX_TRACE_EPOCH | CAP_EXEC_TAP | CAP_HW_WATCHPOINT |
+			CAP_GS_PRIM_RING | CAP_RAM_SNAPSHOT | CAP_SPU2_PROBE_STATUS;
+		AppendProbeValue<u32>(reply, kProtocolVersion);
+		AppendProbeValue<u8>(reply, kMinOpcode);
+		AppendProbeValue<u8>(reply, kMaxOpcode);
+		AppendProbeValue<u16>(reply, 0);
+		AppendProbeValue<u64>(reply, kOpcodeMask);
+		AppendProbeValue<u64>(reply, kFeatureFlags);
+		AppendProbeValue<u64>(reply, GetSessionEpoch());
+	}
+
+	void BuildSPU2ProbeStatusPayload(std::vector<u8>& reply)
+	{
+		const SPU2::ProbeStatus status = SPU2::GetProbeStatus();
+		AppendProbeValue<u16>(reply, 1); // Wire layout version.
+		AppendProbeValue<u8>(reply, static_cast<u8>(status.active_tap));
+		AppendProbeValue<u8>(reply, static_cast<u8>(status.last_tap));
+		AppendProbeValue<u8>(reply, static_cast<u8>(status.stop_reason));
+		AppendProbeValue<u8>(reply, status.flags);
+		AppendProbeValue<u16>(reply, 0); // reserved
+		AppendProbeValue<u64>(reply, GetSessionEpoch());
+		AppendProbeValue<u64>(reply, status.observed_lost_frames);
+		AppendProbeValue<u32>(reply, status.spu2_epoch);
+		AppendProbeValue<u32>(reply, status.reset_count);
+		AppendProbeValue<u32>(reply, status.fault_count);
+		AppendProbeValue<u32>(reply, status.buffered_frames);
+		AppendProbeValue<u32>(reply, status.capacity_frames);
+		AppendProbeValue<u32>(reply, status.first_tick);
+		AppendProbeValue<u32>(reply, status.next_tick);
+		AppendProbeValue<u32>(reply, status.fault_tick);
+		AppendProbeValue<u32>(reply, status.current_tick);
+		AppendProbeValue<u32>(reply, status.voice_event_count);
+		AppendProbeValue<u32>(reply, status.lost_voice_events);
+	}
+
 	static IPCBuffer ParseProbeCommand(std::span<const u8> command)
 	{
 		if (command.empty())
@@ -2170,22 +2302,7 @@ namespace PINEServer
 			if (command.size() != 1)
 				return {5, MakeFailIPC(s_ret_buffer)};
 			std::vector<u8> reply(5);
-			constexpr u32 kProtocolVersion = 1;
-			constexpr u8 kMinOpcode = static_cast<u8>(ProbeOpcode::ReadIOP32);
-			constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ClearRamSnapshots);
-			constexpr u64 kOpcodeMask = (1ULL << (kMaxOpcode - kMinOpcode + 1)) - 1ULL;
-			constexpr u64 kFeatureFlags =
-				CAP_SPU2_TAP | CAP_GS_TAP | CAP_PAD_SCHEDULE |
-				CAP_OVERLAY_CONTROLS | CAP_SET_PAUSED | CAP_COMMON_CLOCK | CAP_MEMORY_WATCH |
-				CAP_VOICE_EVENTS_CURSOR | CAP_MIX_TRACE_EPOCH | CAP_EXEC_TAP | CAP_HW_WATCHPOINT |
-				CAP_GS_PRIM_RING | CAP_RAM_SNAPSHOT;
-			AppendProbeValue<u32>(reply, kProtocolVersion);
-			AppendProbeValue<u8>(reply, kMinOpcode);
-			AppendProbeValue<u8>(reply, kMaxOpcode);
-			AppendProbeValue<u16>(reply, 0);
-			AppendProbeValue<u64>(reply, kOpcodeMask);
-			AppendProbeValue<u64>(reply, kFeatureFlags);
-			AppendProbeValue<u64>(reply, GetSessionEpoch());
+			BuildProbeCapabilitiesPayload(reply);
 			const u32 size = static_cast<u32>(reply.size());
 			MakeOkIPC(reply, size);
 			return {static_cast<int>(size), std::move(reply)};
@@ -2263,7 +2380,7 @@ void PINEServer::MainLoop()
 			ResetProbeWatches(true);
 			Host::RunOnCPUThread([] {
 				SPU2::ResetProbe();
-				Pad::ResetAllProbePadOverrides();
+				Pad::ResetAllProbePadStateOnDiscontinuity();
 				u8 active_tmp = 0;
 				u8 state_tmp = 0;
 				ProbeEETrace::ResetExecTaps(true, active_tmp, state_tmp);
@@ -2280,10 +2397,8 @@ void PINEServer::ClientLoop(bool& used_probe)
 {
 	while (!s_end.load(std::memory_order_acquire))
 	{
-		// either int or ssize_t depending on the platform, so we have to
-		// use a bunch of auto
-		auto receive_length = 0;
-		auto end_length = 4;
+		u32 receive_length = 0;
+		u32 end_length = 4;
 		const std::span<u8> ipc_buffer_span(s_ipc_buffer);
 
 		// while we haven't received the entire packet, maybe due to
@@ -2296,40 +2411,30 @@ void PINEServer::ClientLoop(bool& used_probe)
 			if (tmp_length <= 0)
 				return;
 
-			receive_length += tmp_length;
+			receive_length += static_cast<u32>(tmp_length);
 
 			// if we got at least the final size then update
 			if (end_length == 4 && receive_length >= 4)
 			{
-				end_length = FromSpan<u32>(ipc_buffer_span, 0);
-				// we'd like to avoid a client trying to do OOB
-				if (end_length > MAX_IPC_SIZE || end_length < 4)
-				{
-					receive_length = 0;
-					break;
-				}
+				const u32 frame_length = FromSpan<u32>(ipc_buffer_span, 0);
+				// Reject out-of-bounds/malformed frames and close the desynchronized socket.
+				if (!ValidateFrameLength(frame_length))
+					return;
+				end_length = frame_length;
 			}
 		}
 		PINEServer::IPCBuffer res;
 
 		// we remove 4 bytes to get the message size out of the IPC command
 		// size in ParseCommand.
-		// also, if we got a failed command, let's reset the state so we don't
-		// end up deadlocking by getting out of sync, eg when a client
-		// disconnects
 		if (receive_length != 0)
 		{
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
-			if (!command.empty() && command.front() >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-				command.front() <= static_cast<u8>(ProbeOpcode::ClearRamSnapshots))
+			if (!command.empty() && IsProbeOpcode(command.front()))
 			{
 				const auto op = static_cast<ProbeOpcode>(command.front());
-				if (op != ProbeOpcode::GetProbeCapabilities && op != ProbeOpcode::ReadEmulationClock)
-				{
-					used_probe = used_probe || VMManager::HasValidVM() ||
-						op == ProbeOpcode::SetProbeOverlay || op == ProbeOpcode::PollProbeOverlay ||
-						op == ProbeOpcode::SetProbeOverlayControls || op == ProbeOpcode::PollProbeOverlayControls;
-				}
+				if (!IsReadOnlyProbeOpcode(op))
+					used_probe = true;
 				res = ParseProbeCommand(command);
 			}
 			else

@@ -76,6 +76,19 @@ enum class ProbeTap : u8
 	MixTrace,
 };
 
+enum class ProbeStopReason : u8
+{
+	None = 0,
+	Manual = 1,
+	Overflow = 2,
+	TickDiscontinuity = 3,
+	Reset = 4,
+};
+
+inline constexpr u8 PROBE_STATUS_FLAG_COUNTING_LOSS = 1u << 0;
+inline constexpr u8 PROBE_STATUS_FLAG_MIX_TRACE = 1u << 1;
+inline constexpr u8 PROBE_STATUS_FLAG_UNOBSERVED_TICK_GAP = 1u << 2;
+
 struct ProbeMixerSettings
 {
 	u64 voice_mask = PROBE_ALL_VOICES;
@@ -89,6 +102,26 @@ struct ProbePCMRead
 	u32 first_tick;
 	u32 frames;
 	u32 dropped;
+};
+
+struct ProbeStatus
+{
+	ProbeTap active_tap = ProbeTap::Off;
+	ProbeTap last_tap = ProbeTap::Off;
+	ProbeStopReason stop_reason = ProbeStopReason::None;
+	u8 flags = 0;
+	u32 spu2_epoch = 0;
+	u32 reset_count = 0;
+	u32 fault_count = 0;
+	u32 buffered_frames = 0;
+	u32 capacity_frames = 0;
+	u32 first_tick = 0;
+	u32 next_tick = 0;
+	u32 fault_tick = 0;
+	u32 current_tick = 0;
+	u32 voice_event_count = 0;
+	u32 lost_voice_events = 0;
+	u64 observed_lost_frames = 0;
 };
 
 // Stereo pairs, in wire order. Internal buses retain their full signed precision.
@@ -123,6 +156,9 @@ std::span<const ProbeVoiceEvent> GetProbeVoiceEvents();
 u32 GetProbeLostVoiceEvents();
 u32 GetProbeEpoch();
 u32 GetProbeResetCount();
+ProbeStatus GetProbeStatus();
+bool IsProbeCountingLoss();
+void NoteProbeFaultedMixTick();
 
 } // namespace SPU2
 

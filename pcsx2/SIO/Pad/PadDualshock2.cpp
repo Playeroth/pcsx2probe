@@ -238,6 +238,33 @@ void Pad::ResetProbePadOverride(u8 unifiedSlot)
 	slot.run_id = 0;
 	slot.poll_in_progress = false;
 	slot.latched_use_probe = false;
+	slot.latched_state = 0;
+	slot.latched_buttons_le = 0xffffu;
+	slot.latched_buttons_ds2 = 0xffffffffu;
+	slot.latched_rx = 0x7fu;
+	slot.latched_ry = 0x7fu;
+	slot.latched_lx = 0x7fu;
+	slot.latched_ly = 0x7fu;
+	slot.latched_run_id = 0;
+	slot.latched_pad_mode = 0;
+	slot.latched_l1_pressure = 0;
+	slot.latched_l1_pressure_sent = 0;
+}
+
+void Pad::ClearProbePadHistory(u8 unifiedSlot)
+{
+	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS)
+		return;
+	auto& slot = s_probe_pad_slots[unifiedSlot];
+	slot.events.clear();
+	slot.dropped_events = 0;
+	slot.has_last_logged = false;
+	slot.last_logged_buttons_le = 0xffffu;
+	slot.last_logged_rx = 0x7fu;
+	slot.last_logged_ry = 0x7fu;
+	slot.last_logged_lx = 0x7fu;
+	slot.last_logged_ly = 0x7fu;
+	slot.last_logged_state = 0;
 }
 
 bool Pad::SetProbePadSchedule(u8 unifiedSlot, u8 mode, u32 tick_ee_addr, u32 run_id,
@@ -339,6 +366,15 @@ void Pad::ResetAllProbePadOverrides()
 {
 	for (u8 i = 0; i < PROBE_PAD_MAX_SLOTS; ++i)
 		ResetProbePadOverride(i);
+}
+
+void Pad::ResetAllProbePadStateOnDiscontinuity()
+{
+	for (u8 i = 0; i < PROBE_PAD_MAX_SLOTS; ++i)
+	{
+		ResetProbePadOverride(i);
+		ClearProbePadHistory(i);
+	}
 }
 
 static const InputBindingInfo s_bindings[] = {
@@ -1397,8 +1433,6 @@ bool PadDualshock2::Freeze(StateWrapper& sw)
 	sw.Do(&vibrationMotors);
 	sw.Do(&smallMotorLastConfig);
 	sw.Do(&largeMotorLastConfig);
-	if (sw.IsReading())
-		Pad::ResetProbePadOverride(this->unifiedSlot);
 	return !sw.HasError();
 }
 

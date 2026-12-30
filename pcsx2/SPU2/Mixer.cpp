@@ -36,11 +36,16 @@ namespace
 	std::array<SPU2::ProbeMixFrame, PROBE_PCM_CAPACITY> s_probe_mix{};
 	u32 s_probe_epoch = 0;
 	bool s_probe_mix_trace = false;
+	SPU2::ProbeTap s_probe_last_tap = SPU2::ProbeTap::Off;
+	SPU2::ProbeStopReason s_probe_stop_reason = SPU2::ProbeStopReason::None;
+	bool s_probe_counting_loss = false;
 	u32 s_probe_read = 0;
 	u32 s_probe_size = 0;
 	u32 s_probe_first_tick = 0;
 	u32 s_probe_next_tick = 0;
 	u32 s_probe_dropped = 0;
+	u32 s_probe_fault_tick = 0;
+	u64 s_probe_observed_lost_frames = 0;
 	std::array<SPU2::ProbeVoiceEvent, 4096> s_probe_events{};
 	u32 s_probe_event_count = 0;
 	u32 s_probe_event_loss = 0;
@@ -69,9 +74,10 @@ void SPU2::SetProbeInputMask(u8 mask)
 
 void SPU2::SetProbeTap(ProbeTap tap)
 {
-	s_probe_settings.tap = tap;
 	if (tap != ProbeTap::Off)
 	{
+		s_probe_settings.tap = tap;
+		s_probe_last_tap = tap;
 		++s_probe_epoch;
 		++s_probe_reset_count;
 		s_probe_mix_trace = (tap == ProbeTap::MixTrace);
@@ -80,28 +86,52 @@ void SPU2::SetProbeTap(ProbeTap tap)
 		s_probe_first_tick = Cycles + 1;
 		s_probe_next_tick = s_probe_first_tick;
 		s_probe_dropped = 0;
+		s_probe_fault_tick = 0;
+		s_probe_observed_lost_frames = 0;
+		s_probe_stop_reason = ProbeStopReason::None;
+		s_probe_counting_loss = false;
 		s_probe_event_count = 0;
 		s_probe_event_loss = 0;
+		return;
 	}
+
+	const bool was_active = (s_probe_settings.tap != ProbeTap::Off);
+	s_probe_settings.tap = ProbeTap::Off;
+	s_probe_counting_loss = false;
+	if (was_active)
+		s_probe_stop_reason = ProbeStopReason::Manual;
 }
 
 void SPU2::ResetProbe()
 {
+	const bool interrupted = (s_probe_settings.tap != ProbeTap::Off) || s_probe_counting_loss ||
+		(s_probe_size > 0) || (s_probe_event_count > 0);
 	++s_probe_epoch;
 	++s_probe_reset_count;
 	s_probe_mix_trace = false;
 	s_probe_settings = {};
+	s_probe_last_tap = ProbeTap::Off;
+	s_probe_read = 0;
 	s_probe_size = 0;
 	s_probe_dropped = 0;
+	s_probe_fault_tick = 0;
+	s_probe_observed_lost_frames = 0;
+	s_probe_counting_loss = false;
+	s_probe_stop_reason = interrupted ? ProbeStopReason::Reset : ProbeStopReason::None;
 	s_probe_event_count = 0;
 	s_probe_event_loss = 0;
 	s_probe_first_tick = Cycles + 1;
+	s_probe_next_tick = s_probe_first_tick;
 }
 
 void SPU2::RecordProbeKeyEvent(u32 core, u32 voice, bool key_on)
 {
 	if (s_probe_settings.tap == ProbeTap::Off)
+	{
+		if (s_probe_counting_loss)
+			++s_probe_event_loss;
 		return;
+	}
 	if (s_probe_event_count == s_probe_events.size())
 	{
 		++s_probe_event_loss;
@@ -135,13 +165,54 @@ u32 SPU2::GetProbeResetCount()
 	return s_probe_reset_count;
 }
 
+SPU2::ProbeStatus SPU2::GetProbeStatus()
+{
+	ProbeStatus status;
+	status.active_tap = s_probe_settings.tap;
+	status.last_tap = s_probe_last_tap;
+	status.stop_reason = s_probe_stop_reason;
+	status.flags = static_cast<u8>(
+		(s_probe_counting_loss ? PROBE_STATUS_FLAG_COUNTING_LOSS : 0u) |
+		(s_probe_mix_trace ? PROBE_STATUS_FLAG_MIX_TRACE : 0u) |
+		(s_probe_stop_reason == ProbeStopReason::TickDiscontinuity ? PROBE_STATUS_FLAG_UNOBSERVED_TICK_GAP : 0u));
+	status.spu2_epoch = s_probe_epoch;
+	status.reset_count = s_probe_reset_count;
+	status.fault_count = s_probe_dropped;
+	status.buffered_frames = s_probe_size;
+	status.capacity_frames = PROBE_PCM_CAPACITY;
+	status.first_tick = s_probe_first_tick;
+	status.next_tick = s_probe_next_tick;
+	status.fault_tick = s_probe_fault_tick;
+	status.current_tick = Cycles;
+	status.voice_event_count = s_probe_event_count;
+	status.lost_voice_events = s_probe_event_loss;
+	status.observed_lost_frames = s_probe_observed_lost_frames;
+	return status;
+}
+
+bool SPU2::IsProbeCountingLoss()
+{
+	return s_probe_counting_loss;
+}
+
+void SPU2::NoteProbeFaultedMixTick()
+{
+	if (s_probe_counting_loss)
+		++s_probe_observed_lost_frames;
+}
+
 static bool ReserveProbeFrame(u32& index)
 {
 	// Stop at the first discontinuity. Allow the client to drain the intact prefix.
-	if (s_probe_size == PROBE_PCM_CAPACITY || Cycles != s_probe_next_tick)
+	const bool tick_gap = (Cycles != s_probe_next_tick);
+	if (tick_gap || s_probe_size == PROBE_PCM_CAPACITY)
 	{
+		s_probe_stop_reason = tick_gap ? SPU2::ProbeStopReason::TickDiscontinuity : SPU2::ProbeStopReason::Overflow;
+		s_probe_fault_tick = Cycles;
 		++s_probe_dropped;
+		++s_probe_observed_lost_frames; // Includes this first rejected frame.
 		s_probe_settings.tap = SPU2::ProbeTap::Off;
+		s_probe_counting_loss = true;
 		return false;
 	}
 
@@ -795,6 +866,10 @@ void spu2Mix()
 		const StereoOut32& sample = probe.tap == SPU2::ProbeTap::Final ? Out :
 		                                                                 (probe.tap == SPU2::ProbeTap::Core0Wet ? wet0 : wet1);
 		SPU2::PushProbePCM(static_cast<s16>(clamp_mix(sample.Left)), static_cast<s16>(clamp_mix(sample.Right)));
+	}
+	else if (SPU2::IsProbeCountingLoss()) [[unlikely]]
+	{
+		SPU2::NoteProbeFaultedMixTick();
 	}
 
 	spu2Output(Out);

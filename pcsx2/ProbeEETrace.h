@@ -35,6 +35,10 @@ namespace ProbeEETrace
 	static constexpr u8 kAccessFlagIsWrite = 1u << 0;
 	static constexpr u8 kAccessFlagValueChanged = 1u << 1;
 	static constexpr u8 kAccessFlagIsFpuStore = 1u << 2;
+	static constexpr u8 kAccessFlagIsCop2Store = 1u << 3;
+	static constexpr u8 kAccessFlagValueTruncated = 1u << 4;
+	static constexpr u8 kAccessFlagPartialStore = 1u << 5;
+	static constexpr u8 kAccessFlagMemoryUnreadable = 1u << 6;
 
 	// Wire size: 76 bytes (serialized field-by-field via AppendProbeValue<T>).
 	// Note on dynarec delay-slot semantics: hooks execute before the branch

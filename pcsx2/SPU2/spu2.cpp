@@ -486,8 +486,11 @@ s32 SPU2freeze(FreezeAction mode, freezeData* data)
 	switch (mode)
 	{
 		case FreezeAction::Load:
+		{
+			const s32 ret = SPU2Savestate::ThawIt(spud);
 			SPU2::ResetProbe();
-			return SPU2Savestate::ThawIt(spud);
+			return ret;
+		}
 		case FreezeAction::Save:
 			return SPU2Savestate::FreezeIt(spud);
 

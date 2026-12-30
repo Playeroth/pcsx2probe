@@ -8,6 +8,9 @@
 
 #include "common/Pcsx2Types.h"
 
+#include <span>
+#include <vector>
+
 // PINE uses a concept of "slot" to be able to communicate with multiple
 // emulators at the same time, each slot should be unique to each emulator to
 // allow PnP and configurable by the end user so that several runs don't
@@ -61,6 +64,7 @@ namespace PINEServer
 		SaveRamSnapshot = 0xa8,
 		LoadRamSnapshot = 0xa9,
 		ClearRamSnapshots = 0xaa,
+		ReadSPU2ProbeStatus = 0xab,
 	};
 
 	enum ProbeFeatureFlag : u64
@@ -78,13 +82,32 @@ namespace PINEServer
 		CAP_HW_WATCHPOINT = 1ULL << 10,
 		CAP_GS_PRIM_RING = 1ULL << 11,
 		CAP_RAM_SNAPSHOT = 1ULL << 12,
+		CAP_SPU2_PROBE_STATUS = 1ULL << 13,
+	};
+
+	struct RingRamRange
+	{
+		u32 ee_addr = 0;
+		u16 size = 0;
 	};
 
 	u64 BumpSessionEpoch();
 	u64 GetSessionEpoch();
 	void PollProbeWatches(u8 sample_point);
 	void NotifyProbeWatchDiscontinuity();
+	void NotifyVMShutdown();
 	void ResetProbeWatches(bool disarm_all);
+	bool ConfigureRingRam(std::span<const RingRamRange> ranges, bool sample_now);
+	void ClearRingRamConfig();
+	void SnapshotLatestRingRam(u64& out_ee_cycle, std::vector<u8>& out_ram_blob);
+
+	bool ValidateFrameLength(u32 frame_length);
+	bool IsProbeOpcode(u8 opcode);
+	bool IsReadOnlyProbeOpcode(ProbeOpcode op);
+	void ComputeWriteEECodeClearRange(u32 address, u32& out_start, u32& out_dwords);
+	void ComputeWriteIOPCodeClearRange(u32 offset, u32& out_start, u32& out_dwords);
+	void BuildProbeCapabilitiesPayload(std::vector<u8>& reply);
+	void BuildSPU2ProbeStatusPayload(std::vector<u8>& reply);
 
 	bool IsInitialized();
 	int GetSlot();
