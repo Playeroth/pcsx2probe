@@ -32,8 +32,19 @@ VOICE_FIELDS = (
 ).split()
 EVENT = struct.Struct("<2I2i3H2B")
 EVENT_FIELDS = "spu2_tick ssa gain_left gain_right pitch adsr1 adsr2 id key_on".split()
+CAPABILITIES = struct.Struct("<IBBHQQQ")
+SPU2_STATUS = struct.Struct("<H4BH2Q11I")
+CAP_SPU2_PROBE_STATUS = 1 << 13
 ALL_VOICES = (1 << 48) - 1
 TAPS = {"final": 1, "core0-wet": 2, "core1-wet": 3}
+TAP_NAMES = {0: "off", 1: "final", 2: "core0-wet", 3: "core1-wet", 4: "mix-trace"}
+STOP_REASONS = {
+    0: "none",
+    1: "manual",
+    2: "overflow",
+    3: "tick_discontinuity",
+    4: "reset",
+}
 
 
 class PineRejected(RuntimeError):
@@ -120,6 +131,63 @@ class Probe:
             for event in EVENT.iter_unpack(data[8:])
         ]
         return events, lost
+
+    def capabilities(self):
+        try:
+            data = self.call(0x99)
+        except PineRejected:
+            return None
+        if len(data) != CAPABILITIES.size:
+            raise ValueError(f"Invalid probe capabilities response size {len(data)}")
+        version, min_op, max_op, _reserved, opcode_mask, feature_flags, session_epoch = CAPABILITIES.unpack(data)
+        return {
+            "protocol_version": version,
+            "min_opcode": min_op,
+            "max_opcode": max_op,
+            "opcode_mask": opcode_mask,
+            "feature_flags": feature_flags,
+            "session_epoch": session_epoch,
+            "has_spu2_probe_status": bool(feature_flags & CAP_SPU2_PROBE_STATUS),
+        }
+
+    def spu2_status(self):
+        try:
+            data = self.call(0xab)
+        except PineRejected:
+            return None
+        if len(data) != SPU2_STATUS.size:
+            raise ValueError(f"Invalid SPU2 probe status response size {len(data)}")
+        (
+            version, active_tap, last_tap, stop_reason, flags, _reserved,
+            session_epoch, observed_lost_frames,
+            spu2_epoch, reset_count, fault_count, buffered_frames, capacity_frames,
+            first_tick, next_tick, fault_tick, current_tick,
+            voice_event_count, lost_voice_events,
+        ) = SPU2_STATUS.unpack(data)
+        if version != 1:
+            raise ValueError(f"Unsupported SPU2 probe status version {version}")
+        return {
+            "version": version,
+            "active_tap": TAP_NAMES.get(active_tap, f"unknown({active_tap})"),
+            "last_tap": TAP_NAMES.get(last_tap, f"unknown({last_tap})"),
+            "stop_reason": STOP_REASONS.get(stop_reason, f"unknown({stop_reason})"),
+            "counting_loss": bool(flags & 0x01),
+            "is_mix_trace": bool(flags & 0x02),
+            "has_unobserved_tick_gap": bool(flags & 0x04),
+            "session_epoch": session_epoch,
+            "observed_lost_frames": observed_lost_frames,
+            "spu2_epoch": spu2_epoch,
+            "reset_count": reset_count,
+            "fault_count": fault_count,
+            "buffered_frames": buffered_frames,
+            "capacity_frames": capacity_frames,
+            "first_tick": first_tick,
+            "next_tick": next_tick,
+            "fault_tick": fault_tick,
+            "current_tick": current_tick,
+            "voice_event_count": voice_event_count,
+            "lost_voice_events": lost_voice_events,
+        }
 
     @contextmanager
     def input_gate(self, requested=None):

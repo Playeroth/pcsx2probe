@@ -1,5 +1,6 @@
 add_pcsx2_test(core_test
 	patch_tests.cpp
+	probe_tests.cpp
 	MockMemoryInterface.h
 	StubHost.cpp
 )
@@ -70,6 +71,9 @@ if(WIN32 AND TARGET SDL3::SDL3)
 		get_property(SDL3_DLL_PATH TARGET SDL3::SDL3 PROPERTY IMPORTED_LOCATION_RELEASE)
 	endif()
 	if(SDL3_DLL_PATH)
+		get_filename_component(PCSX2_DEPS_BIN_DIR "${SDL3_DLL_PATH}" DIRECTORY)
+		set_tests_properties(core_test PROPERTIES
+			ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${PCSX2_DEPS_BIN_DIR}")
 		add_custom_command(TARGET core_test POST_BUILD
 			COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:core_test>"
 			COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${SDL3_DLL_PATH}" "$<TARGET_FILE_DIR:core_test>")
