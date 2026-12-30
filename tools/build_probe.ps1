@@ -92,7 +92,7 @@ $ValidationPassed = $false
 if (-not $SkipValidate) {
     Write-Host "[Phase 2/3] Validating C++ (CTest) and Python probe test suites..." -ForegroundColor Cyan
 
-    foreach ($BlockedEnv in @("GTEST_FILTER", "GTEST_TOTAL_SHARDS", "GTEST_SHARD_INDEX", "GTEST_REPEAT")) {
+    foreach ($BlockedEnv in @("GTEST_FILTER", "GTEST_TOTAL_SHARDS", "GTEST_SHARD_INDEX", "GTEST_REPEAT", "GTEST_SHARD_STATUS_FILE", "GTEST_ALSO_RUN_DISABLED_TESTS")) {
         $EnvVal = [Environment]::GetEnvironmentVariable($BlockedEnv)
         if (-not [string]::IsNullOrEmpty($EnvVal)) {
             throw "Refusing filtered/sharded/repeated validation: environment variable $BlockedEnv is set ('$EnvVal')."
@@ -133,7 +133,7 @@ if (-not $SkipValidate) {
     }
 
     $TargetCounts = @{}
-    $TargetTexts = @{}
+    $ExecutedCxx = @{}
     $CxxPassedCount = 0
     foreach ($TargetName in @("common_test", "core_test")) {
         $TargetMatch = [regex]::Match($CTestOutput, "Test #(\d+):\s+" + [regex]::Escape($TargetName) + "\s+\.+\s+Passed")
@@ -145,7 +145,6 @@ if (-not $SkipValidate) {
         $PrefixPattern = "(?m)^" + [regex]::Escape($TargetIdx) + ":\s?(.*)$"
         $TargetLines = foreach ($lm in [regex]::Matches($CTestOutput, $PrefixPattern)) { $lm.Groups[1].Value }
         $TargetText = ($TargetLines -join [Environment]::NewLine)
-        $TargetTexts[$TargetName] = $TargetText
 
         $RunMatch = [regex]::Match($TargetText, "\[=+\]\s+Running\s+(\d+)\s+tests?\s+from\s+\d+\s+test\s+suites?\.")
         $RanMatch = [regex]::Match($TargetText, "\[=+\]\s+(\d+)\s+tests?\s+from\s+\d+\s+test\s+suites?\s+ran\.")
@@ -161,22 +160,87 @@ if (-not $SkipValidate) {
             Write-Host $CTestOutput
             throw "CTest target '$TargetName' had invalid execution counts (running=$RunN, ran=$RanN, passed=$PassN)."
         }
+
+        $OkMatches = [regex]::Matches($TargetText, "(?m)^\[\s+OK\s+\]\s+([A-Za-z0-9_]+\.[A-Za-z0-9_\/]+)\s+\(\d+\s+ms\)\s*$")
+        $CaseSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($okm in $OkMatches) {
+            $CaseName = $okm.Groups[1].Value
+            if (-not $CaseSet.Add($CaseName)) {
+                Write-Host $CTestOutput
+                throw "CTest target '$TargetName' reported duplicate passing case: $CaseName"
+            }
+        }
+        if ($OkMatches.Count -ne $PassN -or $CaseSet.Count -ne $PassN) {
+            Write-Host $CTestOutput
+            throw "CTest target '$TargetName' passing case count ($($CaseSet.Count)) did not match GoogleTest PASSED summary ($PassN)."
+        }
+
+        $ExecutedCxx[$TargetName] = $CaseSet
         $TargetCounts[$TargetName] = $PassN
         $CxxPassedCount += $PassN
     }
 
-    $RequiredCoreSuites = @(
-        "Patch.",
-        "ProbeSPU2.",
-        "ProbePad.",
-        "ProbeGS.",
-        "ProbePINE.",
-        "ProbeEETrace."
-    )
-    foreach ($SuitePrefix in $RequiredCoreSuites) {
-        if ($TargetTexts["core_test"] -notmatch ("\[\s+OK\s+\]\s+" + [regex]::Escape($SuitePrefix))) {
+    foreach ($SuitePrefix in @("ByteSwap.", "Path.", "StackString.", "StringUtil.", "CodegenTests.")) {
+        $HasSuite = $false
+        foreach ($c in $ExecutedCxx["common_test"]) {
+            if ($c.StartsWith($SuitePrefix, [System.StringComparison]::Ordinal)) { $HasSuite = $true; break }
+        }
+        if (-not $HasSuite) {
             Write-Host $CTestOutput
-            throw "core_test validation did not execute required test suite: $SuitePrefix"
+            throw "common_test validation did not execute required baseline suite: $SuitePrefix"
+        }
+    }
+
+    foreach ($SuitePrefix in @("Patch.", "ReadTest.", "WriteTest.", "ReadAndExpandTest.")) {
+        $HasSuite = $false
+        foreach ($c in $ExecutedCxx["core_test"]) {
+            if ($c.StartsWith($SuitePrefix, [System.StringComparison]::Ordinal)) { $HasSuite = $true; break }
+        }
+        if (-not $HasSuite) {
+            Write-Host $CTestOutput
+            throw "core_test validation did not execute required baseline suite: $SuitePrefix"
+        }
+    }
+
+    $RequiredProbeCxxCases = @(
+        "ProbeSPU2.FreezeLoadResetsProbeAfterCyclesThawed",
+        "ProbeSPU2.FreezeLoadRejectsIncompatibleAndCorruptDataWithoutResettingProbe",
+        "ProbeSPU2.FiveStateContinuityOverflowDiscontinuityShutdownResetRestart",
+        "ProbePad.FreezeReadClearsAllSlotsAndBufferedHistoryPreservingPollCounter",
+        "ProbePad.FreezeReadRejectsInvalidTypeAndCorruptMismatchWithoutClearingProbe",
+        "ProbePad.OverrideClearPreservesHistoryWhileDiscontinuityClearsHistory",
+        "ProbeGS.DiscontinuityInvalidatesCommittedAndRingFramesPreservingMonotonicSeq",
+        "ProbeEETrace.SQC2UsesVU0RegisterAndFull128BitChangeDetection",
+        "ProbeEETrace.PartialStoresMatchExactByteSpanAndValue",
+        "ProbePINE.CapabilitiesDispatchFramingWireAndClearRange"
+    )
+    foreach ($ReqCase in $RequiredProbeCxxCases) {
+        if (-not $ExecutedCxx["core_test"].Contains($ReqCase)) {
+            Write-Host $CTestOutput
+            throw "core_test validation did not execute required probe regression case: $ReqCase"
+        }
+    }
+
+    # Cross-check source-defined tests in probe_tests.cpp so newly added or #if-0'd tests cannot silently disappear.
+    $ProbeTestsSrc = Join-Path $RepoRoot "tests\ctest\core\probe_tests.cpp"
+    if (-not (Test-Path -LiteralPath $ProbeTestsSrc)) {
+        throw "Required probe test source file missing: $ProbeTestsSrc"
+    }
+    $ProbeSrcText = Get-Content -LiteralPath $ProbeTestsSrc -Raw
+    $ProbeSrcNoComments = [regex]::Replace($ProbeSrcText, '"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|/\*[\s\S]*?\*/|//[^\r\n]*', {
+        param($m)
+        if ($m.Value.StartsWith("/")) { return "" }
+        return $m.Value
+    })
+    $SourceProbeCases = [regex]::Matches($ProbeSrcNoComments, "\bTEST(?:_F)?\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)")
+    if ($SourceProbeCases.Count -eq 0) {
+        throw "No TEST() definitions found in $ProbeTestsSrc"
+    }
+    foreach ($sm in $SourceProbeCases) {
+        $SrcCase = "$($sm.Groups[1].Value).$($sm.Groups[2].Value)"
+        if (-not $ExecutedCxx["core_test"].Contains($SrcCase)) {
+            Write-Host $CTestOutput
+            throw "core_test validation did not execute source-defined probe test (stale build or disabled code?): $SrcCase"
         }
     }
 
@@ -203,10 +267,63 @@ if (-not $SkipValidate) {
         throw "Python probe validation did not finish with clean OK (skips or failures are not allowed)."
     }
 
-    foreach ($PyClass in @("RecordTests", "InputGateTests", "ProbeStatusAndCompatibilityTests")) {
-        if ($PyOutput -notmatch ([regex]::Escape($PyClass) + "\.\w+\)\s+\.\.\.\s+ok")) {
+    $ExecutedPy = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $PyOkMatches = [regex]::Matches($PyOutput, "(?m)^([A-Za-z0-9_]+)\s+\(([A-Za-z0-9_.]+)\)\s+\.\.\.\s+ok\s*$")
+    foreach ($pm in $PyOkMatches) {
+        $MethodName = $pm.Groups[1].Value
+        $QualName = $pm.Groups[2].Value
+        $CanonicalPyCase = if ($QualName.EndsWith(".$MethodName", [System.StringComparison]::Ordinal)) {
+            $QualName
+        } else {
+            "$QualName.$MethodName"
+        }
+        if (-not $ExecutedPy.Add($CanonicalPyCase)) {
             Write-Host $PyOutput
-            throw "Python probe validation did not execute required test class: $PyClass"
+            throw "Python probe validation reported duplicate passing test case: $CanonicalPyCase"
+        }
+    }
+    if ($PyOkMatches.Count -ne $PyTestCount -or $ExecutedPy.Count -ne $PyTestCount) {
+        Write-Host $PyOutput
+        throw "Python probe passing case count ($($ExecutedPy.Count)) did not match unittest Ran summary ($PyTestCount)."
+    }
+
+    $RequiredPyCases = @(
+        "test_record.RecordTests.test_trigger_and_wrapped_tick_keep_native_alignment",
+        "test_record.RecordTests.test_fixed_window_trims_last_block",
+        "test_record.RecordTests.test_discontinuous_ticks_fail",
+        "test_record.InputGateTests.test_restores_previous_mask_after_exception",
+        "test_record.InputGateTests.test_old_fork_allows_default_without_writing",
+        "test_record.InputGateTests.test_cli_passes_zero_mask_through",
+        "test_record.ProbeStatusAndCompatibilityTests.test_capabilities_decodes_spu2_status_flag_and_bounds",
+        "test_record.ProbeStatusAndCompatibilityTests.test_capabilities_returns_none_on_older_build",
+        "test_record.ProbeStatusAndCompatibilityTests.test_spu2_status_decodes_overflow_and_discontinuity_wire_fields",
+        "test_record.ProbeStatusAndCompatibilityTests.test_spu2_status_returns_none_on_older_build_and_rejects_bad_payload",
+        "test_record.ProbeStatusAndCompatibilityTests.test_legacy_read_pcm_wire_format_preserved"
+    )
+    foreach ($ReqPy in $RequiredPyCases) {
+        if (-not $ExecutedPy.Contains($ReqPy)) {
+            Write-Host $PyOutput
+            throw "Python probe validation did not execute required regression case: $ReqPy"
+        }
+    }
+
+    # Cross-check AST-defined test_* methods in tools/pine_probe/**/test_*.py so no case silently fails discovery.
+    $AstScript = "import ast, pathlib, sys; d=pathlib.Path(sys.argv[1]); out=[]; " +
+        "[out.extend([('.'.join(f.relative_to(d).with_suffix('').parts), n.name, m.name) for n in ast.parse(f.read_text(encoding='utf-8'), str(f)).body if isinstance(n, ast.ClassDef) for m in n.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith('test_')]) for f in sorted(d.rglob('test_*.py')) if '__pycache__' not in f.parts]; " +
+        "seen=set(); dups=[f'{a}.{b}.{c}' for a,b,c in out if f'{a}.{b}.{c}' in seen or seen.add(f'{a}.{b}.{c}')]; " +
+        "sys.exit('DUPLICATE:' + ','.join(dups)) if dups else print('\n'.join(f'{a}.{b}.{c}' for a,b,c in out))"
+    $AstRun = Invoke-NativeCaptured -FilePath "python" -Arguments @("-B", "-I", "-c", $AstScript, $PyTestDir)
+    if ($AstRun.ExitCode -ne 0) {
+        throw "Python probe AST test inventory failed: $($AstRun.Output)"
+    }
+    $AstCases = @($AstRun.Output -split "\r?\n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($AstCases.Count -eq 0) {
+        throw "No Python test_* methods discovered in $PyTestDir"
+    }
+    foreach ($AstCase in $AstCases) {
+        if (-not $ExecutedPy.Contains($AstCase)) {
+            Write-Host $PyOutput
+            throw "Python probe validation did not execute AST-defined test case: $AstCase"
         }
     }
 

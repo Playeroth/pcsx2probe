@@ -87,36 +87,45 @@ s32 SPU2Savestate::FreezeIt(DataBlock& spud)
 
 s32 SPU2Savestate::ThawIt(DataBlock& spud)
 {
-	if (spud.spu2id != SAVE_ID || spud.version < SAVE_VERSION)
+	if (spud.spu2id != SAVE_ID || spud.version != SAVE_VERSION)
 	{
-		fprintf(stderr, "\n*** SPU2 Warning:\n");
+		fprintf(stderr, "\n*** SPU2 Error:\n");
 		if (spud.spu2id == SAVE_ID)
-			fprintf(stderr, "\tSavestate version is from an older version of PCSX2.\n");
+			fprintf(stderr, "\tSavestate version (0x%04x) is incompatible with this version of PCSX2 (0x%04x).\n",
+				spud.version, SAVE_VERSION);
 		else
 			fprintf(stderr, "\tThe savestate you are trying to load is incorrect or corrupted.\n");
-
-		fprintf(stderr,
-				"\tAudio may not recover correctly.  Save your game to memorycard, reset,\n\n"
-				"\tand then continue from there.\n\n");
-
-		// Do *not* reset the cores.
-		// We'll need some "hints" as to how the cores should be initialized, and the
-		// only way to get that is to use the game's existing core settings and hope
-		// they kinda match the settings for the savestate (IRQ enables and such).
-
-		// adpcm cache : Clear all the cache flags and buffers.
-
-		wipe_the_cache();
+		return -1;
 	}
-	else
+
+	// Validate DMA pointer offsets (u16* within 2 MB IOP RAM) and voice cache indices before mutating live SPU2 state.
+	auto is_valid_dma_offset = [](const u16* ptr) -> bool {
+		return (ptr == reinterpret_cast<const u16*>(-1)) || (reinterpret_cast<size_t>(ptr) <= 0x1ffffe);
+	};
+	for (u32 c = 0; c < 2; c++)
 	{
-		memcpy(spu2regs, spud.unkregs, sizeof(spud.unkregs));
-		memcpy(_spu2mem, spud.mem, sizeof(spud.mem));
+		if (!is_valid_dma_offset(spud.Cores[c].DMAPtr) || !is_valid_dma_offset(spud.Cores[c].DMARPtr))
+		{
+			fprintf(stderr, "\n*** SPU2 Error: Savestate core %u DMA pointer offset out of range.\n", c);
+			return -1;
+		}
+		for (int v = 0; v < 24; v++)
+		{
+			if ((spud.Cores[c].Voices[v].NextA / static_cast<u32>(pcm_WordsPerBlock)) >= static_cast<u32>(pcm_BlockCount))
+			{
+				fprintf(stderr, "\n*** SPU2 Error: Savestate core %u voice %d NextA out of range.\n", c, v);
+				return -1;
+			}
+		}
+	}
 
-		memcpy(Cores, spud.Cores, sizeof(Cores));
-		memcpy(&Spdif, &spud.Spdif, sizeof(Spdif));
+	memcpy(spu2regs, spud.unkregs, sizeof(spud.unkregs));
+	memcpy(_spu2mem, spud.mem, sizeof(spud.mem));
 
-		// Reverse the pointer offset from above.
+	memcpy(Cores, spud.Cores, sizeof(Cores));
+	memcpy(&Spdif, &spud.Spdif, sizeof(Spdif));
+
+	// Reverse the pointer offset from above.
 #define FIX_POINTER(x) \
 	if ((x) == reinterpret_cast<decltype(x)>(-1)) \
 	{ \
@@ -128,33 +137,32 @@ s32 SPU2Savestate::ThawIt(DataBlock& spud)
 		x = reinterpret_cast<decltype(x)>(iopPhysMem(0) + reinterpret_cast<size_t>((x))); \
 	}
 
-		for (u32 i = 0; i < 2; i++)
-		{
-			V_Core& core = Cores[i];
-			FIX_POINTER(core.DMAPtr);
-			FIX_POINTER(core.DMARPtr);
-		}
+	for (u32 i = 0; i < 2; i++)
+	{
+		V_Core& core = Cores[i];
+		FIX_POINTER(core.DMAPtr);
+		FIX_POINTER(core.DMARPtr);
+	}
 
 #undef FIX_POINTER
 
-		OutPos = spud.OutPos;
-		InputPos = spud.InputPos;
-		Cycles = spud.Cycles;
-		lClocks = spud.lClocks;
-		PlayMode = spud.PlayMode;
+	OutPos = spud.OutPos;
+	InputPos = spud.InputPos;
+	Cycles = spud.Cycles;
+	lClocks = spud.lClocks;
+	PlayMode = spud.PlayMode;
 
-		wipe_the_cache();
+	wipe_the_cache();
 
-		// Go through the V_Voice structs and recalculate SBuffer pointer from
-		// the NextA setting.
+	// Go through the V_Voice structs and recalculate SBuffer pointer from
+	// the NextA setting.
 
-		for (int c = 0; c < 2; c++)
+	for (int c = 0; c < 2; c++)
+	{
+		for (int v = 0; v < 24; v++)
 		{
-			for (int v = 0; v < 24; v++)
-			{
-				const int cacheIdx = Cores[c].Voices[v].NextA / pcm_WordsPerBlock;
-				Cores[c].Voices[v].SBuffer = pcm_cache_data[cacheIdx].Sampledata;
-			}
+			const int cacheIdx = Cores[c].Voices[v].NextA / pcm_WordsPerBlock;
+			Cores[c].Voices[v].SBuffer = pcm_cache_data[cacheIdx].Sampledata;
 		}
 	}
 	return 0;

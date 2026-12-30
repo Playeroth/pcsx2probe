@@ -3,6 +3,7 @@
 
 #include "DebugTools/Breakpoints.h"
 #include "GS/GSProbeTap.h"
+#include "IopMem.h"
 #include "Memory.h"
 #include "PINE.h"
 #include "ProbeEETrace.h"
@@ -127,21 +128,138 @@ TEST(ProbeSPU2, FreezeLoadResetsProbeAfterCyclesThawed)
 	EXPECT_EQ(post_read.frames, 0u);
 	EXPECT_EQ(post_read.dropped, 0u);
 	EXPECT_EQ(post_read.first_tick, 1235u);
+}
 
-	// Unsupported/corrupted SPU2 savestate leaves live Cycles intact and still resets probe cleanly once.
+TEST(ProbeSPU2, FreezeLoadRejectsIncompatibleAndCorruptDataWithoutResettingProbe)
+{
+	PrepareCleanSPU2Cores();
+
+	Cycles = 2345;
+	lClocks = 2345ULL * 768ULL;
+	_spu2mem[0] = 0x1357u;
+	Cores[0].DMAPtr = reinterpret_cast<u16*>(iopPhysMem(0) + 0x00013578u);
+	Cores[0].Voices[0].NextA = 0x00012340u;
+
+	freezeData sz{};
+	ASSERT_EQ(SPU2freeze(FreezeAction::Size, &sz), 0);
+	ASSERT_GT(sz.size, 0);
+
+	std::vector<u8> valid_blob(static_cast<size_t>(sz.size), 0);
+	freezeData save_fd{sz.size, valid_blob.data()};
+	ASSERT_EQ(SPU2freeze(FreezeAction::Save, &save_fd), 0);
+	Cores[0].DMAPtr = nullptr;
+
+	// Locate spu2id (offset 0) and version (after 4B spu2id + 0x10000 unkregs + 0x200000 mem).
+	constexpr size_t kVersionOffset = 4u + 0x10000u + 0x200000u;
+	ASSERT_GT(valid_blob.size(), kVersionOffset + 4u);
+	u32 saved_id = 0;
+	u32 saved_ver = 0;
+	std::memcpy(&saved_id, valid_blob.data(), sizeof(saved_id));
+	std::memcpy(&saved_ver, valid_blob.data() + kVersionOffset, sizeof(saved_ver));
+	ASSERT_EQ(saved_id, 0x1227521u);
+	ASSERT_EQ(saved_ver, 0x000eu);
+
+	// Locate NextA and DMAPtr sentinels inside saved blob for out-of-bounds validation.
+	const u32 nexta_sentinel = 0x00012340u;
+	size_t nexta_offset = 0;
+	for (size_t off = kVersionOffset + 4u; off + sizeof(u32) <= valid_blob.size(); off += 4u)
+	{
+		u32 word = 0;
+		std::memcpy(&word, valid_blob.data() + off, sizeof(word));
+		if (word == nexta_sentinel)
+		{
+			nexta_offset = off;
+			break;
+		}
+	}
+	ASSERT_GT(nexta_offset, 0u);
+
+	const size_t dmaptr_sentinel = 0x00013578u;
+	size_t dmaptr_offset = 0;
+	for (size_t off = kVersionOffset + 4u; off + sizeof(size_t) <= valid_blob.size(); off += sizeof(size_t))
+	{
+		size_t ptr_off = 0;
+		std::memcpy(&ptr_off, valid_blob.data() + off, sizeof(ptr_off));
+		if (ptr_off == dmaptr_sentinel)
+		{
+			dmaptr_offset = off;
+			break;
+		}
+	}
+	ASSERT_GT(dmaptr_offset, 0u);
+
+	// Establish distinct live SPU2 + active probe recording state that MUST survive failed loads untouched.
 	Cycles = 7777;
+	lClocks = 7777ULL * 768ULL;
+	_spu2mem[0] = static_cast<s16>(0xBEEFu);
+	Cores[0].Voices[0].NextA = 0x00000100u;
 	SPU2::SetProbeTap(SPU2::ProbeTap::Final);
 	Cycles = 7778;
 	SPU2::PushProbePCM(55, 66);
-	const u32 epoch_before_corrupt = SPU2::GetProbeEpoch();
-	std::vector<u8> corrupt_blob(static_cast<size_t>(sz.size), 0);
-	freezeData corrupt_fd{sz.size, corrupt_blob.data()};
-	ASSERT_EQ(SPU2freeze(FreezeAction::Load, &corrupt_fd), 0);
-	EXPECT_EQ(Cycles, 7778u);
-	EXPECT_EQ(SPU2::GetProbeEpoch(), epoch_before_corrupt + 1u);
-	const SPU2::ProbePCMRead after_corrupt = SPU2::ReadProbePCM(drain.data(), 1);
-	EXPECT_EQ(after_corrupt.frames, 0u);
-	EXPECT_EQ(after_corrupt.first_tick, 7779u);
+
+	const u32 epoch_before = SPU2::GetProbeEpoch();
+	const u32 resets_before = SPU2::GetProbeResetCount();
+
+	auto expect_rejected_without_mutation = [&](freezeData& bad_fd) {
+		EXPECT_EQ(SPU2freeze(FreezeAction::Load, &bad_fd), -1);
+		EXPECT_EQ(Cycles, 7778u);
+		EXPECT_EQ(static_cast<u16>(_spu2mem[0]), 0xBEEFu);
+		EXPECT_EQ(Cores[0].Voices[0].NextA, 0x00000100u);
+		EXPECT_EQ(SPU2::GetProbeEpoch(), epoch_before);
+		EXPECT_EQ(SPU2::GetProbeResetCount(), resets_before);
+		const SPU2::ProbeStatus st = SPU2::GetProbeStatus();
+		EXPECT_EQ(st.active_tap, SPU2::ProbeTap::Final);
+		EXPECT_EQ(st.buffered_frames, 1u);
+		EXPECT_EQ(st.first_tick, 7778u);
+	};
+
+	// 1. Undersized buffer (non-null, size < SizeIt()) must fail closed.
+	std::vector<u8> short_blob(valid_blob.begin(), valid_blob.end() - 1);
+	freezeData short_fd{static_cast<s32>(short_blob.size()), short_blob.data()};
+	expect_rejected_without_mutation(short_fd);
+
+	// 2. Zeroed / wrong spu2id blob must fail closed without bumping probe epoch.
+	std::vector<u8> zero_blob(static_cast<size_t>(sz.size), 0);
+	freezeData zero_fd{sz.size, zero_blob.data()};
+	expect_rejected_without_mutation(zero_fd);
+
+	// 3. Valid spu2id with older incompatible version must fail closed.
+	std::vector<u8> older_blob = valid_blob;
+	const u32 older_ver = saved_ver - 1u;
+	std::memcpy(older_blob.data() + kVersionOffset, &older_ver, sizeof(older_ver));
+	freezeData older_fd{sz.size, older_blob.data()};
+	expect_rejected_without_mutation(older_fd);
+
+	// 4. Valid spu2id with newer/future incompatible version must fail closed.
+	std::vector<u8> newer_blob = valid_blob;
+	const u32 newer_ver = saved_ver + 1u;
+	std::memcpy(newer_blob.data() + kVersionOffset, &newer_ver, sizeof(newer_ver));
+	freezeData newer_fd{sz.size, newer_blob.data()};
+	expect_rejected_without_mutation(newer_fd);
+
+	// 5. Valid spu2id & version with out-of-bounds voice NextA must fail closed without mutating live state.
+	std::vector<u8> bad_nexta_blob = valid_blob;
+	const u32 oob_nexta = 0x00200000u;
+	std::memcpy(bad_nexta_blob.data() + nexta_offset, &oob_nexta, sizeof(oob_nexta));
+	freezeData bad_nexta_fd{sz.size, bad_nexta_blob.data()};
+	expect_rejected_without_mutation(bad_nexta_fd);
+
+	// 6. Valid spu2id & version with out-of-bounds u16* DMAPtr offset (0x1fffff extends past 2 MB IOP RAM) must fail closed.
+	std::vector<u8> bad_dma_blob = valid_blob;
+	const size_t oob_dma = 0x001fffffu;
+	std::memcpy(bad_dma_blob.data() + dmaptr_offset, &oob_dma, sizeof(oob_dma));
+	freezeData bad_dma_fd{sz.size, bad_dma_blob.data()};
+	expect_rejected_without_mutation(bad_dma_fd);
+
+	// Buffered pre-failure PCM frame must still be intact and drainable.
+	std::array<s16, 2> drained{};
+	const SPU2::ProbePCMRead intact = SPU2::ReadProbePCM(drained.data(), 1);
+	EXPECT_EQ(intact.frames, 1u);
+	EXPECT_EQ(intact.first_tick, 7778u);
+	EXPECT_EQ(drained[0], 55);
+	EXPECT_EQ(drained[1], 66);
+
+	SPU2::ResetProbe();
 }
 
 TEST(ProbePad, FreezeReadClearsAllSlotsAndBufferedHistoryPreservingPollCounter)
@@ -209,6 +327,146 @@ TEST(ProbePad, FreezeReadClearsAllSlotsAndBufferedHistoryPreservingPollCounter)
 	ASSERT_TRUE(Pad::ReadProbePadScheduleStatus(2, cleared_sched));
 	EXPECT_EQ(cleared_sched.active, 0u);
 
+	Pad::Shutdown();
+}
+
+TEST(ProbePad, FreezeReadRejectsInvalidTypeAndCorruptMismatchWithoutClearingProbe)
+{
+	const bool prev_mtap1 = EmuConfig.Pad.MultitapPort1_Enabled;
+	const Pad::ControllerType prev_slot0_type = EmuConfig.Pad.Ports[0].Type;
+	const Pad::ControllerType prev_slot7_type = EmuConfig.Pad.Ports[7].Type;
+
+	MemorySettingsInterface si;
+	Pad::Initialize();
+
+	// 1. Capture a valid PAD stream where slot 0 and slot 7 are DualShock2.
+	EmuConfig.Pad.MultitapPort1_Enabled = true;
+	EmuConfig.Pad.Ports[0].Type = Pad::ControllerType::DualShock2;
+	EmuConfig.Pad.Ports[7].Type = Pad::ControllerType::DualShock2;
+	Pad::LoadConfig(si);
+	ASSERT_EQ(Pad::GetPad(7)->GetType(), Pad::ControllerType::DualShock2);
+
+	StateWrapper::VectorMemoryStream slot7_ds2_stream;
+	{
+		StateWrapper sw(&slot7_ds2_stream, StateWrapper::Mode::Write, 1);
+		ASSERT_TRUE(Pad::Freeze(sw));
+	}
+
+	// 2. Capture a valid PAD stream where slot 7 is NotConnected (so overwriting its type to 99 still matches PadBase bytes).
+	EmuConfig.Pad.Ports[7].Type = Pad::ControllerType::NotConnected;
+	Pad::LoadConfig(si);
+	ASSERT_EQ(Pad::GetPad(7)->GetType(), Pad::ControllerType::NotConnected);
+
+	StateWrapper::VectorMemoryStream slot7_none_stream;
+	{
+		StateWrapper sw(&slot7_none_stream, StateWrapper::Mode::Write, 1);
+		ASSERT_TRUE(Pad::Freeze(sw));
+	}
+
+	// Set up active schedule on slot 2 and buffered poll event on slot 0.
+	Pad::ResetAllProbePadStateOnDiscontinuity();
+	vtlb_memWrite<mem32_t>(0x00100104u, 20u);
+	const std::array<Pad::ProbePadScheduleSegment, 1> segs{{{5u, 0xFFFB, 0x7F, 0x7F, 0x7F, 0x7F}}};
+	Pad::ProbePadTickScheduleResult tick_sched{};
+	ASSERT_TRUE(Pad::SetProbePadSchedule(2, 1, 0x00100104u, 404u, segs, tick_sched));
+	ASSERT_EQ(tick_sched.active, 1u);
+	SendDS2Poll(Pad::GetPad(0));
+	const u64 polls_before = Pad::GetProbePadCompletedPolls(0);
+
+	// Case A: Corrupt slot 7's "PadDualshock2" marker on the type-mismatch branch (live=None, state=DualShock2).
+	// Unpatched Pad::Freeze ignores currentPad->Freeze(sw)==false and still returns true + clears probe state!
+	const std::string marker = "PadDualshock2";
+	const auto& orig_ds2 = slot7_ds2_stream.GetBuffer();
+	std::vector<u8> corrupt_mismatch(orig_ds2.begin(), orig_ds2.end());
+	size_t found = 0;
+	size_t second_pos = std::string::npos;
+	for (size_t i = 0; i + marker.size() <= corrupt_mismatch.size(); ++i)
+	{
+		if (std::memcmp(corrupt_mismatch.data() + i, marker.data(), marker.size()) == 0)
+		{
+			++found;
+			if (found == 2u)
+			{
+				second_pos = i;
+				break;
+			}
+		}
+	}
+	ASSERT_NE(second_pos, std::string::npos);
+	corrupt_mismatch[second_pos + marker.size() - 1u] = static_cast<u8>('X');
+
+	{
+		StateWrapper::ReadOnlyMemoryStream rs(corrupt_mismatch.data(), static_cast<u32>(corrupt_mismatch.size()));
+		StateWrapper sw(&rs, StateWrapper::Mode::Read, 1);
+		EXPECT_FALSE(Pad::Freeze(sw));
+	}
+	EXPECT_EQ(Pad::GetPad(7)->GetType(), Pad::ControllerType::NotConnected);
+	Pad::ProbePadTickScheduleResult sched_after_fail{};
+	ASSERT_TRUE(Pad::ReadProbePadScheduleStatus(2, sched_after_fail));
+	EXPECT_EQ(sched_after_fail.active, 1u);
+
+	// Case B: Out-of-range ControllerType enum (99) on slot 7 (last slot).
+	// Locate slot 7's ControllerType byte right before the 8th "PadBase" marker (4B len + 7B "PadBase").
+	const auto& orig_none = slot7_none_stream.GetBuffer();
+	std::vector<u8> invalid_type(orig_none.begin(), orig_none.end());
+	const std::string base_marker = "PadBase";
+	size_t base_found = 0;
+	size_t eighth_base_pos = std::string::npos;
+	for (size_t i = 0; i + base_marker.size() <= invalid_type.size(); ++i)
+	{
+		if (std::memcmp(invalid_type.data() + i, base_marker.data(), base_marker.size()) == 0)
+		{
+			++base_found;
+			if (base_found == 8u)
+			{
+				eighth_base_pos = i;
+				break;
+			}
+		}
+	}
+	ASSERT_NE(eighth_base_pos, std::string::npos);
+	ASSERT_GE(eighth_base_pos, 5u);
+	const size_t slot7_type_pos = eighth_base_pos - 5u; // 1B ControllerType + 4B string length
+	ASSERT_EQ(invalid_type[slot7_type_pos], static_cast<u8>(Pad::ControllerType::NotConnected));
+	invalid_type[slot7_type_pos] = 99u;
+
+	{
+		StateWrapper::ReadOnlyMemoryStream rs(invalid_type.data(), static_cast<u32>(invalid_type.size()));
+		StateWrapper sw(&rs, StateWrapper::Mode::Read, 1);
+		EXPECT_FALSE(Pad::Freeze(sw));
+	}
+	ASSERT_TRUE(Pad::ReadProbePadScheduleStatus(2, sched_after_fail));
+	EXPECT_EQ(sched_after_fail.active, 1u);
+
+	// Buffered pre-failure poll event on slot 0 MUST still be intact after both failed loads.
+	Pad::ProbePadEventsResult ev_after_fails{};
+	ASSERT_TRUE(Pad::ReadProbePadEvents(0, ev_after_fails));
+	EXPECT_FALSE(ev_after_fails.events.empty());
+
+	// Queue one more event so positive control verifies valid mismatch DOES clear buffered history + schedule.
+	SendDS2Poll(Pad::GetPad(0));
+	const u64 polls_before_valid = Pad::GetProbePadCompletedPolls(0);
+	ASSERT_GT(polls_before_valid, polls_before);
+
+	// Case C (positive control): valid type-mismatch PAD stream succeeds, preserves live slot 7 type (None),
+	// clears active schedule + buffered events, and preserves monotonic completed_polls.
+	{
+		StateWrapper::ReadOnlyMemoryStream rs(orig_ds2.data(), static_cast<u32>(orig_ds2.size()));
+		StateWrapper sw(&rs, StateWrapper::Mode::Read, 1);
+		ASSERT_TRUE(Pad::Freeze(sw));
+	}
+	EXPECT_EQ(Pad::GetPad(7)->GetType(), Pad::ControllerType::NotConnected);
+	EXPECT_EQ(Pad::GetProbePadCompletedPolls(0), polls_before_valid);
+	Pad::ProbePadTickScheduleResult sched_after_valid{};
+	ASSERT_TRUE(Pad::ReadProbePadScheduleStatus(2, sched_after_valid));
+	EXPECT_EQ(sched_after_valid.active, 0u);
+	Pad::ProbePadEventsResult ev_after_valid{};
+	ASSERT_TRUE(Pad::ReadProbePadEvents(0, ev_after_valid));
+	EXPECT_TRUE(ev_after_valid.events.empty());
+
+	EmuConfig.Pad.MultitapPort1_Enabled = prev_mtap1;
+	EmuConfig.Pad.Ports[0].Type = prev_slot0_type;
+	EmuConfig.Pad.Ports[7].Type = prev_slot7_type;
 	Pad::Shutdown();
 }
 

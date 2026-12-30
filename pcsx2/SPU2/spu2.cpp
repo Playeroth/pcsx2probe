@@ -481,6 +481,12 @@ s32 SPU2freeze(FreezeAction mode, freezeData* data)
 		return -1;
 	}
 
+	if (data->size < SPU2Savestate::SizeIt())
+	{
+		printf("SPU2 savestate buffer too small (%d < %d)!\n", data->size, SPU2Savestate::SizeIt());
+		return -1;
+	}
+
 	auto& spud = (SPU2Savestate::DataBlock&)*(data->data);
 
 	switch (mode)
@@ -488,8 +494,10 @@ s32 SPU2freeze(FreezeAction mode, freezeData* data)
 		case FreezeAction::Load:
 		{
 			const s32 ret = SPU2Savestate::ThawIt(spud);
+			if (ret != 0)
+				return ret;
 			SPU2::ResetProbe();
-			return ret;
+			return 0;
 		}
 		case FreezeAction::Save:
 			return SPU2Savestate::FreezeIt(spud);

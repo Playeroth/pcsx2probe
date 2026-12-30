@@ -609,24 +609,22 @@ bool Pad::Freeze(StateWrapper& sw)
 			if (sw.HasError())
 				return false;
 
+			if (!GetControllerInfo(statePadType))
+			{
+				Console.Error("PAD state has invalid controller type %u on slot %u! Leaving the current state in place.",
+					static_cast<u32>(statePadType), unifiedSlot);
+				return false;
+			}
+
 			if (!currentPad)
 			{
 				pxAssertMsg(false, fmt::format("Pad::Freeze (on read) Existing Pad {0} was nullptr", unifiedSlot).c_str());
+				return false;
 			}
 			// If the currently configured pad is of a different type than the pad which was used during the savestate...
 			else if (currentPad->GetType() != statePadType)
 			{
 				const ControllerType currentPadType = currentPad->GetType();
-
-				const auto& [port, slot] = sioConvertPadToPortAndSlot(unifiedSlot);
-				Host::AddIconOSDMessage(fmt::format("UnfreezePad{}Changed", unifiedSlot), ICON_FA_GAMEPAD,
-					//: {0} and {1} are the port and multitap slot, {2} and {3} are controller types (e.g. "DualShock 2", "Jogcon")
-					fmt::format(TRANSLATE_FS("Pad",
-									"Controller port {0}, slot {1} has a {2} connected, but the save state has a "
-									"{3}.\nEjecting {2} and replacing it with {3}."),
-						port, slot,
-						GetControllerTypeName(currentPad ? currentPad->GetType() : Pad::ControllerType::NotConnected),
-						GetControllerTypeName(statePadType)));
 
 				// Run the freeze, using a new pad instance of the old type just so we make sure all those attributes
 				// from the state are read out and we aren't going to run into some sort of consistency problem.
@@ -634,7 +632,7 @@ bool Pad::Freeze(StateWrapper& sw)
 
 				if (currentPad)
 				{
-					currentPad->Freeze(sw);
+					const bool freeze_ok = currentPad->Freeze(sw);
 
 					// Now immediately discard whatever malformed pad state we just created, and replace it with a fresh pad loaded
 					// using whatever the current user settings are. Savestates are, by definition, never going to occur in the middle
@@ -642,14 +640,27 @@ bool Pad::Freeze(StateWrapper& sw)
 					// is "stoppable". For all intents and purposes, by the time a savestate is captured, the IOP is "done" and there is no
 					// "pending work" left hanging in SIO2 or the pads. So there is nothing actually lost from just throwing the pad away and making a new one here.
 					currentPad = CreatePad(unifiedSlot, currentPadType, Pad::DEFAULT_EJECT_TICKS);
+					if (!freeze_ok || sw.HasError())
+						return false;
+
+					const auto& [port, slot] = sioConvertPadToPortAndSlot(unifiedSlot);
+					Host::AddIconOSDMessage(fmt::format("UnfreezePad{}Changed", unifiedSlot), ICON_FA_GAMEPAD,
+						//: {0} and {1} are the port and multitap slot, {2} and {3} are controller types (e.g. "DualShock 2", "Jogcon")
+						fmt::format(TRANSLATE_FS("Pad",
+										"Controller port {0}, slot {1} has a {2} connected, but the save state has a "
+										"{3}.\nEjecting {2} and replacing it with {3}."),
+							port, slot,
+							GetControllerTypeName(currentPadType),
+							GetControllerTypeName(statePadType)));
 				}
 				else
 				{
 					pxAssertMsg(false, fmt::format("Pad::Freeze (on read) State Pad {0} was nullptr", unifiedSlot).c_str());
+					return false;
 				}
 			}
 			// ... else, just run the freeze normally.
-			else if (currentPad && !currentPad->Freeze(sw))
+			else if (!currentPad->Freeze(sw))
 			{
 				return false;
 			}
