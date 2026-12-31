@@ -210,9 +210,19 @@ if (-not $SkipValidate) {
         "ProbePad.FreezeReadRejectsInvalidTypeAndCorruptMismatchWithoutClearingProbe",
         "ProbePad.OverrideClearPreservesHistoryWhileDiscontinuityClearsHistory",
         "ProbeGS.DiscontinuityInvalidatesCommittedAndRingFramesPreservingMonotonicSeq",
+        "ProbeGS.SharedSnapshotNoDeepCopyAndDiscontinuity",
         "ProbeEETrace.SQC2UsesVU0RegisterAndFull128BitChangeDetection",
         "ProbeEETrace.PartialStoresMatchExactByteSpanAndValue",
-        "ProbePINE.CapabilitiesDispatchFramingWireAndClearRange"
+        "ProbePINE.CapabilitiesDispatchFramingWireAndClearRange",
+        "ProbePINE.ReadOnlyClassificationAndCommandPeek",
+        "ProbePINE.LastErrorSlotUtf8AndClear",
+        "ProbePINE.BulkMemoryBoundsAndClearRange",
+        "ProbePINE.RingRamBoundsValidation",
+        "ProbePINE.SpeedModeValidationAndRestore",
+        "ProbePINE.SaveLoadSyncRequestValidation",
+        "ProbePINE.DisconnectCleanupCancellationAndSpeedRestore",
+        "ProbeSaveState.SpanLoadingBoundsAndZeroCopy",
+        "ProbeSaveState.ValidateArchiveRejectsBadAndMissingFiles"
     )
     foreach ($ReqCase in $RequiredProbeCxxCases) {
         if (-not $ExecutedCxx["core_test"].Contains($ReqCase)) {
@@ -298,7 +308,14 @@ if (-not $SkipValidate) {
         "test_record.ProbeStatusAndCompatibilityTests.test_capabilities_returns_none_on_older_build",
         "test_record.ProbeStatusAndCompatibilityTests.test_spu2_status_decodes_overflow_and_discontinuity_wire_fields",
         "test_record.ProbeStatusAndCompatibilityTests.test_spu2_status_returns_none_on_older_build_and_rejects_bad_payload",
-        "test_record.ProbeStatusAndCompatibilityTests.test_legacy_read_pcm_wire_format_preserved"
+        "test_record.ProbeStatusAndCompatibilityTests.test_legacy_read_pcm_wire_format_preserved",
+        "test_record.Phase1ProtocolTests.test_reply_cap_matches_server_2mb",
+        "test_record.Phase1ProtocolTests.test_open_socket_and_slow_opcode_timeouts",
+        "test_record.Phase1ProtocolTests.test_new_opcodes_0xac_to_0xb1_wire_roundtrip",
+        "test_record.Phase1ProtocolTests.test_uncovered_agent_opcodes_0x90_to_0xaa_helpers",
+        "test_record.Phase1ProtocolTests.test_protocol_schema_matches_pine_h_and_probe_py",
+        "test_record.Phase1ProtocolTests.test_cli_save_load_sync_slot_does_not_collide_with_pine_slot",
+        "test_record.Phase1ProtocolTests.test_read_gs_prim_ring_frame_with_prims_and_ram_blob"
     )
     foreach ($ReqPy in $RequiredPyCases) {
         if (-not $ExecutedPy.Contains($ReqPy)) {

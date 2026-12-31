@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "Achievements.h"
 #include "BuildVersion.h"
 #include "Common.h"
 #include "Counters.h"
 #include "DebugTools/Breakpoints.h"
+#include "GSDumpReplayer.h"
 #include "IopMem.h"
 #include "Memory.h"
 #include "Host.h"
@@ -14,10 +16,12 @@
 #include "R5900.h"
 #include "SaveState.h"
 #include "SIO/Pad/Pad.h"
+#include "SIO/Sio.h"
 #include "SPU2/defs.h"
 #include "SPU2/spu2.h"
 #include "GS/GSProbeTap.h"
 #include "MTGS.h"
+#include "common/FileSystem.h"
 #include "common/Image.h"
 #include "PINE.h"
 #include "ProbeEETrace.h"
@@ -29,12 +33,15 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <span>
+#include <string>
+#include <string_view>
 #include <sys/types.h>
 #include <thread>
 
@@ -269,13 +276,94 @@ namespace PINEServer
 		}
 	}
 
+	struct ValidatedRingRamRange
+	{
+		u32 phys_offset = 0;
+		u16 size = 0;
+	};
+
 	static constexpr u8 kMaxRingRamRanges = 8;
 	static constexpr u16 kMaxRingRamTotalBytes = 256;
 	static std::atomic<bool> s_ring_ram_active{false};
 	static std::mutex s_ring_ram_mutex;
-	static std::vector<RingRamRange> s_ring_ram_ranges;
+	static std::vector<ValidatedRingRamRange> s_ring_ram_ranges;
 	static u64 s_ring_ram_latest_cycle = 0;
 	static std::vector<u8> s_ring_ram_latest_blob;
+
+	struct LastProbeErrorState
+	{
+		ProbeErrorCode code = ProbeErrorCode::None;
+		u8 failed_opcode = 0;
+		u64 session_epoch = 0;
+		std::string message;
+	};
+	static std::mutex s_last_error_mutex;
+	static LastProbeErrorState s_last_error;
+
+	struct SpeedOverrideState
+	{
+		bool active = false;
+		LimiterModeType mode = LimiterModeType::Nominal;
+		float nominal = 1.0f;
+		float turbo = 2.0f;
+		float slomo = 0.5f;
+	};
+	static std::mutex s_speed_override_mutex;
+	static SpeedOverrideState s_speed_override;
+
+	static std::mutex s_cleanup_mutex;
+	static std::shared_ptr<DisconnectCleanupRequest> s_pending_cleanup;
+	static std::function<void()> s_cancel_inflight_command;
+
+	static std::string_view ClampUtf8Bytes(std::string_view text, size_t max_bytes)
+	{
+		if (text.size() <= max_bytes)
+			return text;
+		size_t end = max_bytes;
+		// Back up over any UTF-8 continuation bytes (10xxxxxx) so we never split a codepoint.
+		while (end > 0 && (static_cast<u8>(text[end]) & 0xC0) == 0x80)
+			--end;
+		return text.substr(0, end);
+	}
+
+	static void AppendRingRamBytesLocked()
+	{
+		if (eeMem == nullptr)
+			return;
+		s_ring_ram_latest_cycle = cpuRegs.cycle;
+		for (const ValidatedRingRamRange& r : s_ring_ram_ranges)
+		{
+			if (r.size == 0)
+				continue;
+			const u8* src = &eeMem->Main[r.phys_offset];
+			s_ring_ram_latest_blob.insert(s_ring_ram_latest_blob.end(), src, src + r.size);
+		}
+	}
+
+	bool ValidateRingRamRanges(std::span<const RingRamRange> ranges, std::vector<u32>& out_offsets)
+	{
+		out_offsets.clear();
+		if (ranges.size() > kMaxRingRamRanges)
+			return false;
+		const u32 ee_limit = std::min<u32>(0x02000000u, Ps2MemSize::ExposedRam);
+		u32 total_bytes = 0;
+		std::vector<u32> offsets;
+		offsets.reserve(ranges.size());
+		for (const RingRamRange& r : ranges)
+		{
+			total_bytes += r.size;
+			if (total_bytes > kMaxRingRamTotalBytes)
+				return false;
+			if (r.ee_addr >= 0x20000000u && (r.ee_addr < 0x80000000u || r.ee_addr >= 0xC0000000u))
+				return false;
+			const u32 offset = r.ee_addr & 0x1FFFFFFFu;
+			if (offset > ee_limit || r.size > ee_limit - offset)
+				return false;
+			offsets.push_back(offset);
+		}
+		out_offsets = std::move(offsets);
+		return true;
+	}
 
 	void SnapshotLatestRingRam(u64& out_ee_cycle, std::vector<u8>& out_ram_blob)
 	{
@@ -286,28 +374,18 @@ namespace PINEServer
 
 	bool ConfigureRingRam(std::span<const RingRamRange> ranges, bool sample_now)
 	{
-		if (ranges.size() > kMaxRingRamRanges)
+		std::vector<u32> offsets;
+		if (!ValidateRingRamRanges(ranges, offsets))
 			return false;
-		u32 total_bytes = 0;
-		for (const RingRamRange& r : ranges)
-		{
-			total_bytes += r.size;
-			if (total_bytes > kMaxRingRamTotalBytes)
-				return false;
-		}
 		const std::lock_guard lock(s_ring_ram_mutex);
-		s_ring_ram_ranges.assign(ranges.begin(), ranges.end());
+		s_ring_ram_ranges.clear();
+		s_ring_ram_ranges.reserve(ranges.size());
+		for (size_t i = 0; i < ranges.size(); ++i)
+			s_ring_ram_ranges.push_back(ValidatedRingRamRange{offsets[i], ranges[i].size});
 		s_ring_ram_latest_cycle = 0;
 		s_ring_ram_latest_blob.clear();
-		if (sample_now && eeMem != nullptr)
-		{
-			s_ring_ram_latest_cycle = cpuRegs.cycle;
-			for (const RingRamRange& r : s_ring_ram_ranges)
-			{
-				for (u16 i = 0; i < r.size; ++i)
-					s_ring_ram_latest_blob.push_back(vtlb_memRead<mem8_t>(r.ee_addr + i));
-			}
-		}
+		if (sample_now)
+			AppendRingRamBytesLocked();
 		s_ring_ram_active.store(true, std::memory_order_release);
 		return true;
 	}
@@ -326,15 +404,8 @@ namespace PINEServer
 		const std::lock_guard lock(s_ring_ram_mutex);
 		s_ring_ram_latest_cycle = 0;
 		s_ring_ram_latest_blob.clear();
-		if (s_ring_ram_active.load(std::memory_order_acquire) && VMManager::HasValidVM() && eeMem != nullptr)
-		{
-			s_ring_ram_latest_cycle = cpuRegs.cycle;
-			for (const RingRamRange& r : s_ring_ram_ranges)
-			{
-				for (u16 i = 0; i < r.size; ++i)
-					s_ring_ram_latest_blob.push_back(vtlb_memRead<mem8_t>(r.ee_addr + i));
-			}
-		}
+		if (s_ring_ram_active.load(std::memory_order_acquire) && VMManager::HasValidVM())
+			AppendRingRamBytesLocked();
 	}
 
 	static constexpr u8 kMaxRamSnapshotSlots = 32;
@@ -628,13 +699,9 @@ void PINEServer::PollProbeWatches(u8 sample_point)
 	if (sample_point == 1 && s_ring_ram_active.load(std::memory_order_acquire))
 	{
 		const std::lock_guard lock(s_ring_ram_mutex);
-		s_ring_ram_latest_cycle = cpuRegs.cycle;
+		s_ring_ram_latest_cycle = 0;
 		s_ring_ram_latest_blob.clear();
-		for (const RingRamRange& r : s_ring_ram_ranges)
-		{
-			for (u16 i = 0; i < r.size; ++i)
-				s_ring_ram_latest_blob.push_back(vtlb_memRead<mem8_t>(r.ee_addr + i));
-		}
+		AppendRingRamBytesLocked();
 	}
 
 	if (!s_watch_active.load(std::memory_order_acquire))
@@ -868,6 +935,15 @@ namespace PINEServer
 		std::memcpy(reply.data() + offset, &value, sizeof(value));
 	}
 
+	static void AppendProbeBytes(std::vector<u8>& reply, const void* data, size_t size)
+	{
+		if (size == 0)
+			return;
+		const size_t offset = reply.size();
+		reply.resize(offset + size);
+		std::memcpy(reply.data() + offset, data, size);
+	}
+
 	static void AppendReverbState(std::vector<u8>& reply, const V_Reverb& rv)
 	{
 		for (const u32 value : {rv.APF1_SIZE, rv.APF2_SIZE, rv.SAME_L_SRC, rv.SAME_R_SRC, rv.DIFF_L_SRC,
@@ -923,10 +999,16 @@ namespace PINEServer
 		}
 	}
 
-	static bool ExecuteProbeCommand(std::span<const u8> command, std::vector<u8>& reply)
+	static bool ExecuteProbeCommand(std::span<const u8> command, std::vector<u8>& reply, ProbeErrorCode& out_err, std::string& out_msg)
 	{
+		out_err = ProbeErrorCode::InvalidArg;
+		out_msg.clear();
 		if (!VMManager::HasValidVM())
+		{
+			out_err = ProbeErrorCode::VmNotRunning;
+			out_msg = "Virtual machine is not running.";
 			return false;
+		}
 
 		const auto op = static_cast<ProbeOpcode>(command.front());
 		const auto args = command.subspan(1);
@@ -1016,6 +1098,7 @@ namespace PINEServer
 				if (!args.empty())
 					return false;
 				const auto events = SPU2::GetProbeVoiceEvents();
+				reply.reserve(reply.size() + 8 + events.size() * 24);
 				AppendProbeValue<u32>(reply, static_cast<u32>(events.size()));
 				AppendProbeValue(reply, SPU2::GetProbeLostVoiceEvents());
 				for (const SPU2::ProbeVoiceEvent& event : events)
@@ -1059,6 +1142,7 @@ namespace PINEServer
 				SPU2::ProbePCMRead result;
 				if (!SPU2::ReadProbeMixTrace(epoch, std::span(frames).first(count), result))
 					return false;
+				reply.reserve(reply.size() + 16 + static_cast<size_t>(result.frames) * 48);
 				AppendProbeValue(reply, epoch);
 				AppendProbeValue(reply, result.first_tick);
 				AppendProbeValue(reply, result.frames);
@@ -1221,34 +1305,47 @@ namespace PINEServer
 			{
 				if (!args.empty())
 					return false;
-				GSProbeTap::FrameSnapshot snap;
-				GSProbeTap::ReadLatestFrame(snap);
+				const std::shared_ptr<const GSProbeTap::FrameSnapshot> snap = GSProbeTap::ReadLatestFrame();
 				const size_t header_pos = reply.size();
+				if (!snap)
+				{
+					AppendProbeValue<u16>(reply, 2);
+					AppendProbeValue<u32>(reply, 0u);
+					AppendProbeValue<u32>(reply, 0u);
+					AppendProbeValue<u16>(reply, 0u);
+					AppendProbeValue<u16>(reply, 0u);
+					AppendProbeValue<u32>(reply, 0u);
+					AppendProbeValue<u32>(reply, 0u);
+					AppendProbeValue<u32>(reply, 0u);
+					AppendProbeValue<u32>(reply, 0u);
+					AppendProbeValue<u32>(reply, 0u);
+					return true;
+				}
 				AppendProbeValue<u16>(reply, 2);
-				AppendProbeValue(reply, snap.frame_seq);
-				AppendProbeValue(reply, snap.gs_vsync_count);
-				AppendProbeValue(reply, snap.disp_w);
-				AppendProbeValue(reply, snap.disp_h);
-				AppendProbeValue(reply, snap.fb_bp);
-				AppendProbeValue(reply, snap.total_prims);
+				AppendProbeValue(reply, snap->frame_seq);
+				AppendProbeValue(reply, snap->gs_vsync_count);
+				AppendProbeValue(reply, snap->disp_w);
+				AppendProbeValue(reply, snap->disp_h);
+				AppendProbeValue(reply, snap->fb_bp);
+				AppendProbeValue(reply, snap->total_prims);
 				AppendProbeValue<u32>(reply, 0); // returned_prims (patched below)
-				AppendProbeValue(reply, snap.dropped_prims);
-				AppendProbeValue(reply, snap.head_evicted_prims);
+				AppendProbeValue(reply, snap->dropped_prims);
+				AppendProbeValue(reply, snap->head_evicted_prims);
 
 				u32 returned_prims = 0;
-				u32 dropped_prims = snap.dropped_prims;
-				u32 head_evicted_prims = snap.head_evicted_prims;
+				u32 dropped_prims = snap->dropped_prims;
+				u32 head_evicted_prims = snap->head_evicted_prims;
 				const size_t budget = MAX_IPC_RETURN_SIZE - 1024;
-				const bool keep_tail = (snap.flags & GSProbeTap::FLAG_KEEP_TAIL) != 0;
+				const bool keep_tail = (snap->flags & GSProbeTap::FLAG_KEEP_TAIL) != 0;
 				size_t start_idx = 0;
 				if (keep_tail)
 				{
 					const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
 					size_t used = 0;
-					start_idx = snap.prims.size();
-					for (size_t i = snap.prims.size(); i > 0; --i)
+					start_idx = snap->prims.size();
+					for (size_t i = snap->prims.size(); i > 0; --i)
 					{
-						const GSProbeTap::PrimRecord& rec = snap.prims[i - 1];
+						const GSProbeTap::PrimRecord& rec = snap->prims[i - 1];
 						if (rec.vertices.size() > 65535)
 						{
 							start_idx = i - 1;
@@ -1263,10 +1360,22 @@ namespace PINEServer
 					head_evicted_prims += static_cast<u32>(start_idx);
 					reply.reserve(reply.size() + used);
 				}
-
-				for (size_t i = start_idx; i < snap.prims.size(); ++i)
+				else
 				{
-					const GSProbeTap::PrimRecord& rec = snap.prims[i];
+					const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
+					size_t est = 0;
+					for (size_t i = 0; i < snap->prims.size() && est < avail; ++i)
+					{
+						const size_t vs = snap->prims[i].vertices.size();
+						if (vs <= 65535)
+							est += 80 + vs * 24;
+					}
+					reply.reserve(reply.size() + std::min(est, avail));
+				}
+
+				for (size_t i = start_idx; i < snap->prims.size(); ++i)
+				{
+					const GSProbeTap::PrimRecord& rec = snap->prims[i];
 					if (rec.vertices.size() > 65535)
 					{
 						dropped_prims++;
@@ -1275,7 +1384,7 @@ namespace PINEServer
 					const size_t rec_bytes = 80 + rec.vertices.size() * 24;
 					if (reply.size() + rec_bytes > budget)
 					{
-						dropped_prims += static_cast<u32>(snap.prims.size() - i);
+						dropped_prims += static_cast<u32>(snap->prims.size() - i);
 						break;
 					}
 					AppendProbeValue(reply, rec.draw_order);
@@ -1514,6 +1623,7 @@ namespace PINEServer
 					s_watch_state.post_remaining = 0;
 				}
 
+				reply.reserve(reply.size() + 36 + out_events.size() * 56);
 				AppendProbeValue<u64>(reply, GetSessionEpoch());
 				AppendProbeValue<u32>(reply, to_return);
 				AppendProbeValue<u32>(reply, remaining);
@@ -1570,6 +1680,7 @@ namespace PINEServer
 				const u32 returned = std::min(available, max_events);
 				const u32 next_cursor = clamped_start + returned;
 				const u32 remaining = total - next_cursor;
+				reply.reserve(reply.size() + 32 + static_cast<size_t>(returned) * 24);
 				AppendProbeValue<u64>(reply, GetSessionEpoch());
 				AppendProbeValue<u32>(reply, SPU2::GetProbeEpoch());
 				AppendProbeValue<u32>(reply, next_cursor);
@@ -1603,6 +1714,7 @@ namespace PINEServer
 				SPU2::ProbePCMRead result;
 				if (!SPU2::ReadProbeMixTrace(epoch, std::span(frames).first(count), result))
 					return false;
+				reply.reserve(reply.size() + 24 + static_cast<size_t>(result.frames) * 48);
 				AppendProbeValue<u64>(reply, GetSessionEpoch());
 				AppendProbeValue<u32>(reply, epoch);
 				AppendProbeValue<u32>(reply, result.first_tick);
@@ -1645,6 +1757,7 @@ namespace PINEServer
 				std::vector<ProbeEETrace::ExecTapEvent> events;
 				if (!ProbeEETrace::ReadExecTrace(max_events, flags, hdr, events))
 					return false;
+				reply.reserve(reply.size() + 32 + events.size() * 72);
 				AppendProbeValue<u64>(reply, hdr.session_epoch);
 				AppendProbeValue<u32>(reply, hdr.returned);
 				AppendProbeValue<u32>(reply, hdr.remaining);
@@ -1725,6 +1838,7 @@ namespace PINEServer
 				std::vector<ProbeEETrace::HwWatchEvent> events;
 				if (!ProbeEETrace::ReadHwWatchEvents(max_events, flags, hdr, events))
 					return false;
+				reply.reserve(reply.size() + 32 + events.size() * 44);
 				AppendProbeValue<u64>(reply, hdr.session_epoch);
 				AppendProbeValue<u32>(reply, hdr.returned);
 				AppendProbeValue<u32>(reply, hdr.remaining);
@@ -1821,38 +1935,38 @@ namespace PINEServer
 				if (!args.empty())
 					return false;
 				GSProbeTap::RingPopResult popped = GSProbeTap::PopRingFrame();
-				const GSProbeTap::FrameSnapshot& snap = popped.frame;
+				const GSProbeTap::FrameSnapshot* snap = (popped.has_frame && popped.frame) ? popped.frame.get() : nullptr;
 				const size_t header_pos = reply.size();
 				AppendProbeValue<u16>(reply, 2);
-				AppendProbeValue(reply, popped.has_frame ? snap.frame_seq : 0u);
-				AppendProbeValue(reply, popped.has_frame ? snap.gs_vsync_count : 0u);
-				AppendProbeValue(reply, popped.has_frame ? snap.disp_w : static_cast<u16>(0));
-				AppendProbeValue(reply, popped.has_frame ? snap.disp_h : static_cast<u16>(0));
-				AppendProbeValue(reply, popped.has_frame ? snap.fb_bp : 0u);
-				AppendProbeValue(reply, popped.has_frame ? snap.total_prims : 0u);
+				AppendProbeValue(reply, snap ? snap->frame_seq : 0u);
+				AppendProbeValue(reply, snap ? snap->gs_vsync_count : 0u);
+				AppendProbeValue(reply, snap ? snap->disp_w : static_cast<u16>(0));
+				AppendProbeValue(reply, snap ? snap->disp_h : static_cast<u16>(0));
+				AppendProbeValue(reply, snap ? snap->fb_bp : 0u);
+				AppendProbeValue(reply, snap ? snap->total_prims : 0u);
 				AppendProbeValue<u32>(reply, 0); // returned_prims (patched below)
-				AppendProbeValue(reply, popped.has_frame ? snap.dropped_prims : 0u);
-				AppendProbeValue(reply, popped.has_frame ? snap.head_evicted_prims : 0u);
+				AppendProbeValue(reply, snap ? snap->dropped_prims : 0u);
+				AppendProbeValue(reply, snap ? snap->head_evicted_prims : 0u);
 
 				u32 returned_prims = 0;
-				u32 dropped_prims = popped.has_frame ? snap.dropped_prims : 0u;
-				u32 head_evicted_prims = popped.has_frame ? snap.head_evicted_prims : 0u;
-				const size_t ram_len = (popped.has_frame && snap.ram_blob.size() <= 65535) ? snap.ram_blob.size() : 0u;
+				u32 dropped_prims = snap ? snap->dropped_prims : 0u;
+				u32 head_evicted_prims = snap ? snap->head_evicted_prims : 0u;
+				const size_t ram_len = (snap && snap->ram_blob.size() <= 65535) ? snap->ram_blob.size() : 0u;
 				const size_t trailer_bytes = 4 + 4 + 8 + 2 + ram_len;
 				const size_t budget = (MAX_IPC_RETURN_SIZE > 1024 + trailer_bytes) ? (MAX_IPC_RETURN_SIZE - 1024 - trailer_bytes) : 0u;
 
-				if (popped.has_frame)
+				if (snap)
 				{
-					const bool keep_tail = (snap.flags & GSProbeTap::FLAG_KEEP_TAIL) != 0;
+					const bool keep_tail = (snap->flags & GSProbeTap::FLAG_KEEP_TAIL) != 0;
 					size_t start_idx = 0;
 					if (keep_tail)
 					{
 						const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
 						size_t used = 0;
-						start_idx = snap.prims.size();
-						for (size_t i = snap.prims.size(); i > 0; --i)
+						start_idx = snap->prims.size();
+						for (size_t i = snap->prims.size(); i > 0; --i)
 						{
-							const GSProbeTap::PrimRecord& rec = snap.prims[i - 1];
+							const GSProbeTap::PrimRecord& rec = snap->prims[i - 1];
 							if (rec.vertices.size() > 65535)
 							{
 								start_idx = i - 1;
@@ -1867,10 +1981,22 @@ namespace PINEServer
 						head_evicted_prims += static_cast<u32>(start_idx);
 						reply.reserve(reply.size() + used + trailer_bytes);
 					}
-
-					for (size_t i = start_idx; i < snap.prims.size(); ++i)
+					else
 					{
-						const GSProbeTap::PrimRecord& rec = snap.prims[i];
+						const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
+						size_t est = 0;
+						for (size_t i = 0; i < snap->prims.size() && est < avail; ++i)
+						{
+							const size_t vs = snap->prims[i].vertices.size();
+							if (vs <= 65535)
+								est += 80 + vs * 24;
+						}
+						reply.reserve(reply.size() + std::min(est, avail) + trailer_bytes);
+					}
+
+					for (size_t i = start_idx; i < snap->prims.size(); ++i)
+					{
+						const GSProbeTap::PrimRecord& rec = snap->prims[i];
 						if (rec.vertices.size() > 65535)
 						{
 							dropped_prims++;
@@ -1879,7 +2005,7 @@ namespace PINEServer
 						const size_t rec_bytes = 80 + rec.vertices.size() * 24;
 						if (reply.size() + rec_bytes > budget)
 						{
-							dropped_prims += static_cast<u32>(snap.prims.size() - i);
+							dropped_prims += static_cast<u32>(snap->prims.size() - i);
 							break;
 						}
 						AppendProbeValue(reply, rec.draw_order);
@@ -1917,10 +2043,10 @@ namespace PINEServer
 
 				AppendProbeValue(reply, popped.buffered_remaining);
 				AppendProbeValue(reply, popped.ring_dropped_frames);
-				AppendProbeValue<u64>(reply, popped.has_frame ? snap.ee_cycle : 0ULL);
+				AppendProbeValue<u64>(reply, snap ? snap->ee_cycle : 0ULL);
 				AppendProbeValue<u16>(reply, static_cast<u16>(ram_len));
-				if (ram_len > 0)
-					reply.insert(reply.end(), snap.ram_blob.begin(), snap.ram_blob.begin() + static_cast<ptrdiff_t>(ram_len));
+				if (snap && ram_len > 0)
+					reply.insert(reply.end(), snap->ram_blob.begin(), snap->ram_blob.begin() + static_cast<ptrdiff_t>(ram_len));
 				return true;
 			}
 			case ProbeOpcode::SaveRamSnapshot:
@@ -2014,21 +2140,335 @@ namespace PINEServer
 				if (!args.empty())
 					return false;
 				BuildSPU2ProbeStatusPayload(reply);
+				out_err = ProbeErrorCode::None;
+				return true;
+			}
+			case ProbeOpcode::SetSpeedMode:
+			{
+				if (args.size() != 6)
+				{
+					out_err = ProbeErrorCode::InvalidArg;
+					out_msg = "SetSpeedMode requires 6 argument bytes.";
+					return false;
+				}
+				const u8 mode = args[0];
+				const u8 flags = args[1];
+				const float scalar = ReadProbeValue<float>(args, 2);
+				if (!ValidateSpeedModeRequest(mode, flags, scalar, Achievements::IsHardcoreModeActive(),
+						EmuConfig.EmulationSpeed.NominalScalar, EmuConfig.EmulationSpeed.TurboScalar,
+						EmuConfig.EmulationSpeed.SlomoScalar, out_err))
+				{
+					out_msg = (out_err == ProbeErrorCode::UnsupportedInMode) ?
+								  "Slow motion is not allowed in Hardcore mode." :
+								  "Invalid SetSpeedMode parameters.";
+					return false;
+				}
+				SaveSpeedOverrideIfInactive();
+				const LimiterModeType prev_mode = VMManager::GetLimiterMode();
+				const float prev_target = VMManager::GetTargetSpeed();
+				const auto new_mode = static_cast<LimiterModeType>(mode);
+				if ((flags & 0x01u) != 0)
+				{
+					if (new_mode == LimiterModeType::Nominal)
+						EmuConfig.EmulationSpeed.NominalScalar = scalar;
+					else if (new_mode == LimiterModeType::Turbo)
+						EmuConfig.EmulationSpeed.TurboScalar = scalar;
+					else if (new_mode == LimiterModeType::Slomo)
+						EmuConfig.EmulationSpeed.SlomoScalar = scalar;
+				}
+				VMManager::SetLimiterMode(new_mode);
+				if ((flags & 0x01u) != 0 && prev_mode == new_mode)
+					VMManager::UpdateTargetSpeed();
+				const u8 active_mode = static_cast<u8>(VMManager::GetLimiterMode());
+				const float active_target = VMManager::GetTargetSpeed();
+				const u8 changed = (prev_mode != new_mode || prev_target != active_target) ? 1u : 0u;
+				AppendProbeValue<u8>(reply, active_mode);
+				AppendProbeValue<u8>(reply, changed);
+				AppendProbeValue<u16>(reply, 0);
+				AppendProbeValue<float>(reply, active_target);
+				out_err = ProbeErrorCode::None;
+				return true;
+			}
+			case ProbeOpcode::SaveStateSync:
+			{
+				SaveLoadSyncParams params;
+				if (!ValidateSaveLoadSyncRequest(args, false, params, out_err))
+				{
+					out_msg = "Invalid SaveStateSync arguments.";
+					return false;
+				}
+				if (GSDumpReplayer::IsReplayingDump())
+				{
+					out_err = ProbeErrorCode::UnsupportedInMode;
+					out_msg = "Cannot save state while replaying a GS dump.";
+					return false;
+				}
+				if (MemcardBusy::IsBusy())
+				{
+					out_err = ProbeErrorCode::Busy;
+					out_msg = "Memory card is busy.";
+					return false;
+				}
+				const std::string resolved_path = (params.target_kind == 0) ?
+													  VMManager::GetCurrentSaveStateFileName(params.slot, false) :
+													  params.path;
+				if (resolved_path.empty())
+				{
+					out_err = ProbeErrorCode::IoError;
+					out_msg = "Unable to resolve savestate path.";
+					return false;
+				}
+				bool save_failed = false;
+				std::string save_error;
+				VMManager::SaveState(resolved_path.c_str(), false, params.backup,
+					[&save_failed, &save_error](const std::string& msg) {
+						save_failed = true;
+						save_error = msg;
+					});
+				if (save_failed)
+				{
+					out_err = ProbeErrorCode::IoError;
+					out_msg = save_error.empty() ? "Save state failed." : save_error;
+					return false;
+				}
+				const s64 file_size = FileSystem::GetPathFileSize(resolved_path.c_str());
+				if (file_size < 0)
+				{
+					out_err = ProbeErrorCode::IoError;
+					out_msg = "Failed to stat saved state file.";
+					return false;
+				}
+				AppendProbeValue<u8>(reply, params.target_kind);
+				AppendProbeValue<u8>(reply, params.backup ? 1u : 0u);
+				AppendProbeValue<u16>(reply, 0);
+				AppendProbeValue<s32>(reply, params.target_kind == 0 ? params.slot : -1);
+				AppendProbeValue<u64>(reply, static_cast<u64>(file_size));
+				AppendProbeValue<u64>(reply, GetSessionEpoch());
+				out_err = ProbeErrorCode::None;
+				return true;
+			}
+			case ProbeOpcode::LoadStateSync:
+			{
+				SaveLoadSyncParams params;
+				if (!ValidateSaveLoadSyncRequest(args, true, params, out_err))
+				{
+					out_msg = "Invalid LoadStateSync arguments.";
+					return false;
+				}
+				if (Achievements::IsHardcoreModeActive())
+				{
+					out_err = ProbeErrorCode::UnsupportedInMode;
+					out_msg = "Cannot load state while Hardcore mode is active.";
+					return false;
+				}
+				if (GSDumpReplayer::IsReplayingDump())
+				{
+					out_err = ProbeErrorCode::UnsupportedInMode;
+					out_msg = "Cannot load state while replaying a GS dump.";
+					return false;
+				}
+				if (MemcardBusy::IsBusy())
+				{
+					out_err = ProbeErrorCode::Busy;
+					out_msg = "Memory card is busy.";
+					return false;
+				}
+				const std::string resolved_path = (params.target_kind == 0) ?
+													  VMManager::GetCurrentSaveStateFileName(params.slot, params.backup) :
+													  params.path;
+				if (resolved_path.empty() || !FileSystem::FileExists(resolved_path.c_str()))
+				{
+					out_err = ProbeErrorCode::IoError;
+					out_msg = "Savestate file does not exist.";
+					return false;
+				}
+				Error load_err;
+				if (!SaveState_ValidateArchive(resolved_path, &load_err))
+				{
+					out_err = ProbeErrorCode::CorruptOrInvalidState;
+					out_msg = load_err.IsValid() ? std::string(load_err.GetDescription()) : "Invalid savestate archive.";
+					return false;
+				}
+				const bool loaded = (params.target_kind == 0) ?
+										VMManager::LoadStateFromSlot(params.slot, params.backup, &load_err) :
+										VMManager::LoadState(resolved_path.c_str(), &load_err);
+				if (!loaded)
+				{
+					out_err = ProbeErrorCode::CorruptOrInvalidState;
+					out_msg = load_err.IsValid() ? std::string(load_err.GetDescription()) : "Failed to load savestate.";
+					return false;
+				}
+				AppendProbeValue<u8>(reply, params.target_kind);
+				AppendProbeValue<u8>(reply, params.backup ? 1u : 0u);
+				AppendProbeValue<u16>(reply, 0);
+				AppendProbeValue<s32>(reply, params.target_kind == 0 ? params.slot : -1);
+				AppendProbeValue<u64>(reply, GetSessionEpoch());
+				out_err = ProbeErrorCode::None;
+				return true;
+			}
+			case ProbeOpcode::ReadMemoryBulk:
+			{
+				if (args.size() != 9)
+				{
+					out_err = ProbeErrorCode::InvalidArg;
+					out_msg = "ReadMemoryBulk requires 9 argument bytes.";
+					return false;
+				}
+				const u8 domain = args[0];
+				const u32 address = ReadProbeValue<u32>(args, 1);
+				const u32 size = ReadProbeValue<u32>(args, 5);
+				u32 phys_off = 0;
+				if (!ValidateBulkMemoryRequest(domain, address, size, false, 0, phys_off, out_err))
+				{
+					out_msg = (out_err == ProbeErrorCode::TooLarge) ?
+								  "ReadMemoryBulk size exceeds reply cap." :
+								  "Invalid ReadMemoryBulk domain, address, or size.";
+					return false;
+				}
+				const size_t header_pos = reply.size();
+				reply.reserve(header_pos + 9 + static_cast<size_t>(size));
+				AppendProbeValue<u8>(reply, domain);
+				AppendProbeValue<u32>(reply, address);
+				AppendProbeValue<u32>(reply, size);
+				if (domain == 0)
+				{
+					if (!eeMem)
+					{
+						reply.resize(header_pos);
+						out_err = ProbeErrorCode::InternalError;
+						out_msg = "EE memory is unavailable.";
+						return false;
+					}
+					AppendProbeBytes(reply, &eeMem->Main[phys_off], size);
+				}
+				else if (domain == 1)
+				{
+					if (!iopMem)
+					{
+						reply.resize(header_pos);
+						out_err = ProbeErrorCode::InternalError;
+						out_msg = "IOP memory is unavailable.";
+						return false;
+					}
+					const size_t data_pos = reply.size();
+					reply.resize(data_pos + size);
+					if (!iopMemSafeReadBytes(phys_off, reply.data() + data_pos, size))
+					{
+						reply.resize(header_pos);
+						out_err = ProbeErrorCode::InvalidArg;
+						out_msg = "IOP bulk read rejected.";
+						return false;
+					}
+				}
+				else
+				{
+					const u8* spu2_base = reinterpret_cast<const u8*>(GetMemPtr(0));
+					if (!spu2_base)
+					{
+						reply.resize(header_pos);
+						out_err = ProbeErrorCode::InternalError;
+						out_msg = "SPU2 memory is unavailable.";
+						return false;
+					}
+					AppendProbeBytes(reply, spu2_base + phys_off, size);
+				}
+				out_err = ProbeErrorCode::None;
+				return true;
+			}
+			case ProbeOpcode::WriteMemoryBulk:
+			{
+				if (args.size() < 12)
+				{
+					out_err = ProbeErrorCode::InvalidArg;
+					out_msg = "WriteMemoryBulk requires at least 12 argument bytes.";
+					return false;
+				}
+				const u8 domain = args[0];
+				const u8 flags = args[1];
+				const u16 reserved = ReadProbeValue<u16>(args, 2);
+				const u32 address = ReadProbeValue<u32>(args, 4);
+				const u32 size = ReadProbeValue<u32>(args, 8);
+				if (reserved != 0)
+				{
+					out_err = ProbeErrorCode::InvalidArg;
+					out_msg = "WriteMemoryBulk reserved field must be zero.";
+					return false;
+				}
+				u32 phys_off = 0;
+				if (!ValidateBulkMemoryRequest(domain, address, size, true, flags, phys_off, out_err))
+				{
+					out_msg = (out_err == ProbeErrorCode::TooLarge) ?
+								  "WriteMemoryBulk size exceeds frame cap." :
+								  "Invalid WriteMemoryBulk domain, flags, address, or size.";
+					return false;
+				}
+				if (args.size() != 12 + static_cast<size_t>(size))
+				{
+					out_err = ProbeErrorCode::InvalidArg;
+					out_msg = "WriteMemoryBulk payload length mismatch.";
+					return false;
+				}
+				const u8* src = args.data() + 12;
+				if (domain == 0)
+				{
+					if (!eeMem)
+					{
+						out_err = ProbeErrorCode::InternalError;
+						out_msg = "EE memory is unavailable.";
+						return false;
+					}
+					std::memcpy(&eeMem->Main[phys_off], src, size);
+					if ((flags & 0x01u) != 0 && Cpu)
+					{
+						u32 clear_start = 0;
+						u32 clear_dwords = 0;
+						ComputeWriteMemoryClearRange(phys_off, size, clear_start, clear_dwords);
+						Cpu->Clear(clear_start, clear_dwords);
+					}
+				}
+				else if (domain == 1)
+				{
+					if (!iopMem)
+					{
+						out_err = ProbeErrorCode::InternalError;
+						out_msg = "IOP memory is unavailable.";
+						return false;
+					}
+					if (!iopMemSafeWriteBytes(phys_off, src, size))
+					{
+						out_err = ProbeErrorCode::InvalidArg;
+						out_msg = "IOP bulk write rejected.";
+						return false;
+					}
+					if ((flags & 0x01u) != 0 && psxCpu)
+					{
+						u32 clear_start = 0;
+						u32 clear_dwords = 0;
+						ComputeWriteMemoryClearRange(phys_off, size, clear_start, clear_dwords);
+						psxCpu->Clear(clear_start, clear_dwords);
+					}
+				}
+				else
+				{
+					u8* spu2_base = reinterpret_cast<u8*>(GetMemPtr(0));
+					if (!spu2_base)
+					{
+						out_err = ProbeErrorCode::InternalError;
+						out_msg = "SPU2 memory is unavailable.";
+						return false;
+					}
+					std::memcpy(spu2_base + phys_off, src, size);
+				}
+				AppendProbeValue<u8>(reply, domain);
+				AppendProbeValue<u8>(reply, flags);
+				AppendProbeValue<u16>(reply, 0);
+				AppendProbeValue<u32>(reply, address);
+				AppendProbeValue<u32>(reply, size);
+				out_err = ProbeErrorCode::None;
 				return true;
 			}
 		}
 		return false;
-	}
-
-	static std::string_view ClampUtf8Bytes(std::string_view text, size_t max_bytes)
-	{
-		if (text.size() <= max_bytes)
-			return text;
-		size_t end = max_bytes;
-		// Back up over any UTF-8 continuation bytes (10xxxxxx) so we never split a codepoint.
-		while (end > 0 && (static_cast<u8>(text[end]) & 0xC0) == 0x80)
-			--end;
-		return text.substr(0, end);
 	}
 
 	static bool ParseOverlayCommandDirect(std::span<const u8> command, std::vector<u8>& reply)
@@ -2215,6 +2655,44 @@ namespace PINEServer
 		return false;
 	}
 
+	static_assert(MAX_IPC_SIZE == kMaxIpcSize, "MAX_IPC_SIZE must match kMaxIpcSize");
+	static_assert(MAX_IPC_RETURN_SIZE == kMaxIpcReturnSize, "MAX_IPC_RETURN_SIZE must match kMaxIpcReturnSize");
+
+	void SetLastProbeError(ProbeErrorCode code, u8 failed_opcode, std::string_view message, u64 session_epoch)
+	{
+		const std::string_view clamped = ClampUtf8Bytes(message, 255);
+		const std::lock_guard lock(s_last_error_mutex);
+		s_last_error.code = code;
+		s_last_error.failed_opcode = failed_opcode;
+		s_last_error.session_epoch = session_epoch;
+		s_last_error.message.assign(clamped.data(), clamped.size());
+	}
+
+	void ClearLastProbeError()
+	{
+		const std::lock_guard lock(s_last_error_mutex);
+		s_last_error = {};
+	}
+
+	void BuildLastProbeErrorPayload(std::vector<u8>& reply, bool clear_after)
+	{
+		LastProbeErrorState snapshot;
+		{
+			const std::lock_guard lock(s_last_error_mutex);
+			snapshot = s_last_error;
+			if (clear_after)
+				s_last_error = {};
+		}
+		const std::string_view clamped = ClampUtf8Bytes(snapshot.message, 255);
+		AppendProbeValue<u16>(reply, static_cast<u16>(snapshot.code));
+		AppendProbeValue<u8>(reply, snapshot.failed_opcode);
+		AppendProbeValue<u8>(reply, 0);
+		AppendProbeValue<u64>(reply, snapshot.session_epoch);
+		AppendProbeValue<u16>(reply, static_cast<u16>(clamped.size()));
+		if (!clamped.empty())
+			reply.insert(reply.end(), clamped.begin(), clamped.end());
+	}
+
 	bool ValidateFrameLength(u32 frame_length)
 	{
 		return frame_length >= 4u && frame_length <= static_cast<u32>(MAX_IPC_SIZE);
@@ -2223,14 +2701,143 @@ namespace PINEServer
 	bool IsProbeOpcode(u8 opcode)
 	{
 		return opcode >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-			opcode <= static_cast<u8>(ProbeOpcode::ReadSPU2ProbeStatus);
+			opcode <= static_cast<u8>(ProbeOpcode::WriteMemoryBulk);
 	}
 
 	bool IsReadOnlyProbeOpcode(ProbeOpcode op)
 	{
-		return op == ProbeOpcode::GetProbeCapabilities ||
-			op == ProbeOpcode::ReadEmulationClock ||
-			op == ProbeOpcode::ReadSPU2ProbeStatus;
+		switch (op)
+		{
+			case ProbeOpcode::ReadIOP32:
+			case ProbeOpcode::SPU2Snapshot:
+			case ProbeOpcode::ReadSPU2RAM:
+			case ProbeOpcode::ReadPadScheduleStatus:
+			case ProbeOpcode::ReadGSPrimFrame:
+			case ProbeOpcode::CaptureGSFrame:
+			case ProbeOpcode::GetProbeCapabilities:
+			case ProbeOpcode::ReadEmulationClock:
+			case ProbeOpcode::ReadVoiceEventsEx:
+			case ProbeOpcode::ReadSPU2ProbeStatus:
+			case ProbeOpcode::GetLastProbeError:
+			case ProbeOpcode::ReadMemoryBulk:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	bool IsReadOnlyProbeCommand(std::span<const u8> command)
+	{
+		if (command.empty())
+			return false;
+		const auto op = static_cast<ProbeOpcode>(command.front());
+		if (IsReadOnlyProbeOpcode(op))
+			return true;
+		if (op == ProbeOpcode::SetInputMask)
+			return command.size() == 1;
+		if (op == ProbeOpcode::ReadWatchEvents || op == ProbeOpcode::ReadExecTrace || op == ProbeOpcode::ReadHwWatchEvents)
+			return command.size() == 5 && command[3] == kWatchReadPeek && command[4] == 0x00;
+		return false;
+	}
+
+	bool ValidateBulkMemoryRequest(u8 domain, u32 address, u32 size, bool is_write, u8 flags, u32& out_offset, ProbeErrorCode& out_err)
+	{
+		out_offset = 0;
+		out_err = ProbeErrorCode::None;
+		if (size == 0)
+		{
+			out_err = ProbeErrorCode::InvalidArg;
+			return false;
+		}
+		if (is_write)
+		{
+			if ((flags & ~0x01u) != 0)
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+			if (size > kMaxBulkWriteBytes)
+			{
+				out_err = ProbeErrorCode::TooLarge;
+				return false;
+			}
+		}
+		else
+		{
+			if (flags != 0)
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+			if (size > kMaxBulkReadBytes)
+			{
+				out_err = ProbeErrorCode::TooLarge;
+				return false;
+			}
+		}
+
+		if (domain == 0)
+		{
+			if (address >= 0x20000000u && (address < 0x80000000u || address >= 0xC0000000u))
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+			const u32 offset = address & 0x1FFFFFFFu;
+			const u32 ee_limit = std::min<u32>(0x02000000u, Ps2MemSize::ExposedRam);
+			if (offset > ee_limit || size > ee_limit - offset)
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+			out_offset = offset;
+			return true;
+		}
+		if (domain == 1)
+		{
+			if (address >= 0x20000000u && (address < 0x80000000u || address >= 0xC0000000u))
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+			const u32 offset = address & 0x1FFFFFFFu;
+			const u32 iop_limit = Ps2MemSize::ExposedIopRam;
+			if (offset > iop_limit || size > iop_limit - offset)
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+			out_offset = offset;
+			return true;
+		}
+		if (domain == 2)
+		{
+			if (is_write && (flags & 0x01u) != 0)
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+			constexpr u32 kSpu2Limit = 0x200000u;
+			if (address > kSpu2Limit || size > kSpu2Limit - address)
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+			out_offset = address;
+			return true;
+		}
+
+		out_err = ProbeErrorCode::InvalidArg;
+		return false;
+	}
+
+	void ComputeWriteMemoryClearRange(u32 offset, u32 size, u32& out_start, u32& out_dwords)
+	{
+		const u32 aligned_start = offset & ~3u;
+		const u64 aligned_end = (static_cast<u64>(offset) + static_cast<u64>(size) + 3ull) & ~3ull;
+		const u32 clear_start = (aligned_start >= 4u) ? (aligned_start - 4u) : aligned_start;
+		out_start = clear_start;
+		out_dwords = static_cast<u32>((aligned_end - clear_start) / 4ull);
 	}
 
 	void ComputeWriteEECodeClearRange(u32 address, u32& out_start, u32& out_dwords)
@@ -2251,13 +2858,14 @@ namespace PINEServer
 	{
 		constexpr u32 kProtocolVersion = 1;
 		constexpr u8 kMinOpcode = static_cast<u8>(ProbeOpcode::ReadIOP32);
-		constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::ReadSPU2ProbeStatus);
+		constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::WriteMemoryBulk);
 		constexpr u64 kOpcodeMask = (1ULL << (kMaxOpcode - kMinOpcode + 1)) - 1ULL;
 		constexpr u64 kFeatureFlags =
 			CAP_SPU2_TAP | CAP_GS_TAP | CAP_PAD_SCHEDULE |
 			CAP_OVERLAY_CONTROLS | CAP_SET_PAUSED | CAP_COMMON_CLOCK | CAP_MEMORY_WATCH |
 			CAP_VOICE_EVENTS_CURSOR | CAP_MIX_TRACE_EPOCH | CAP_EXEC_TAP | CAP_HW_WATCHPOINT |
-			CAP_GS_PRIM_RING | CAP_RAM_SNAPSHOT | CAP_SPU2_PROBE_STATUS;
+			CAP_GS_PRIM_RING | CAP_RAM_SNAPSHOT | CAP_SPU2_PROBE_STATUS |
+			CAP_LAST_ERROR | CAP_SPEED_CONTROL | CAP_SYNC_SAVESTATE | CAP_BULK_MEMORY;
 		AppendProbeValue<u32>(reply, kProtocolVersion);
 		AppendProbeValue<u8>(reply, kMinOpcode);
 		AppendProbeValue<u8>(reply, kMaxOpcode);
@@ -2291,18 +2899,207 @@ namespace PINEServer
 		AppendProbeValue<u32>(reply, status.lost_voice_events);
 	}
 
+	bool ValidateSpeedModeRequest(u8 mode, u8 flags, float scalar, bool hardcore_active,
+		float current_nominal, float current_turbo, float current_slomo, ProbeErrorCode& out_err)
+	{
+		out_err = ProbeErrorCode::None;
+		if (mode > static_cast<u8>(LimiterModeType::Unlimited) || (flags & ~0x01u) != 0)
+		{
+			out_err = ProbeErrorCode::InvalidArg;
+			return false;
+		}
+		const bool apply_scalar = (flags & 0x01u) != 0;
+		const auto limiter = static_cast<LimiterModeType>(mode);
+		if (apply_scalar)
+		{
+			if (limiter == LimiterModeType::Unlimited || !std::isfinite(scalar) || scalar < 0.05f || scalar > 10.0f)
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+		}
+		if (hardcore_active && limiter != LimiterModeType::Unlimited)
+		{
+			float effective_scalar = 1.0f;
+			if (apply_scalar)
+				effective_scalar = scalar;
+			else if (limiter == LimiterModeType::Nominal)
+				effective_scalar = current_nominal;
+			else if (limiter == LimiterModeType::Turbo)
+				effective_scalar = current_turbo;
+			else if (limiter == LimiterModeType::Slomo)
+				effective_scalar = current_slomo;
+			if (effective_scalar < 1.0f)
+			{
+				out_err = ProbeErrorCode::UnsupportedInMode;
+				return false;
+			}
+		}
+		return true;
+	}
+
+	void SaveSpeedOverrideIfInactive()
+	{
+		const std::lock_guard lock(s_speed_override_mutex);
+		if (s_speed_override.active)
+			return;
+		s_speed_override.active = true;
+		s_speed_override.mode = VMManager::GetLimiterMode();
+		s_speed_override.nominal = EmuConfig.EmulationSpeed.NominalScalar;
+		s_speed_override.turbo = EmuConfig.EmulationSpeed.TurboScalar;
+		s_speed_override.slomo = EmuConfig.EmulationSpeed.SlomoScalar;
+	}
+
+	void RestoreSpeedOverrideIfActive()
+	{
+		SpeedOverrideState snap;
+		{
+			const std::lock_guard lock(s_speed_override_mutex);
+			if (!s_speed_override.active)
+				return;
+			snap = s_speed_override;
+			s_speed_override.active = false;
+		}
+		EmuConfig.EmulationSpeed.NominalScalar = snap.nominal;
+		EmuConfig.EmulationSpeed.TurboScalar = snap.turbo;
+		EmuConfig.EmulationSpeed.SlomoScalar = snap.slomo;
+		if (VMManager::HasValidVM())
+		{
+			VMManager::SetLimiterMode(snap.mode);
+			VMManager::UpdateTargetSpeed();
+		}
+	}
+
+	bool ValidateSaveLoadSyncRequest(std::span<const u8> args, bool is_load,
+		SaveLoadSyncParams& out_params, ProbeErrorCode& out_err)
+	{
+		out_params = {};
+		out_err = ProbeErrorCode::None;
+		if (args.size() < 8)
+		{
+			out_err = ProbeErrorCode::InvalidArg;
+			return false;
+		}
+		const u8 target_kind = args[0];
+		const u8 flags = args[1];
+		const s32 slot_or_reserved = ReadProbeValue<s32>(args, 2);
+		const u16 path_len = ReadProbeValue<u16>(args, 6);
+		if ((flags & ~0x01u) != 0 || args.size() != 8 + static_cast<size_t>(path_len))
+		{
+			out_err = ProbeErrorCode::InvalidArg;
+			return false;
+		}
+		const bool backup = (flags & 0x01u) != 0;
+		if (target_kind == 0)
+		{
+			if (slot_or_reserved < 0 || slot_or_reserved > VMManager::NUM_SAVE_STATE_SLOTS || path_len != 0)
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+			out_params.target_kind = 0;
+			out_params.backup = backup;
+			out_params.slot = slot_or_reserved;
+			return true;
+		}
+		if (target_kind == 1)
+		{
+			if (slot_or_reserved != 0 || path_len == 0 || path_len > 512 || (is_load && backup))
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+			const std::string_view path_view(reinterpret_cast<const char*>(args.data() + 8), path_len);
+			if (path_view.find('\0') != std::string_view::npos)
+			{
+				out_err = ProbeErrorCode::InvalidArg;
+				return false;
+			}
+			out_params.target_kind = 1;
+			out_params.backup = backup;
+			out_params.slot = -1;
+			out_params.path.assign(path_view.data(), path_view.size());
+			return true;
+		}
+		out_err = ProbeErrorCode::InvalidArg;
+		return false;
+	}
+
+	void CancelPendingDisconnectCleanup()
+	{
+		std::shared_ptr<DisconnectCleanupRequest> req;
+		{
+			const std::lock_guard lock(s_cleanup_mutex);
+			req = s_pending_cleanup;
+		}
+		if (!req)
+			return;
+		const std::lock_guard lock(req->mutex);
+		req->cancelled = true;
+		req->cv.notify_all();
+	}
+
+	bool RunCancellableDisconnectCleanup(
+		const std::function<void(std::shared_ptr<DisconnectCleanupRequest>)>& schedule,
+		std::chrono::milliseconds timeout,
+		const std::atomic_bool* stop_flag)
+	{
+		auto req = std::make_shared<DisconnectCleanupRequest>();
+		{
+			const std::lock_guard lock(s_cleanup_mutex);
+			if (stop_flag && stop_flag->load(std::memory_order_acquire))
+				return false;
+			s_pending_cleanup = req;
+		}
+		schedule(req);
+		bool ok = false;
+		{
+			std::unique_lock lock(req->mutex);
+			req->cv.wait_for(lock, timeout, [&req, stop_flag] {
+				return req->done || req->cancelled || (stop_flag && stop_flag->load(std::memory_order_acquire));
+			});
+			if (!req->done)
+				req->cancelled = true;
+			ok = req->done && !req->cancelled;
+		}
+		{
+			const std::lock_guard lock(s_cleanup_mutex);
+			if (s_pending_cleanup == req)
+				s_pending_cleanup.reset();
+		}
+		return ok;
+	}
+
 	static IPCBuffer ParseProbeCommand(std::span<const u8> command)
 	{
 		if (command.empty())
 			return {5, MakeFailIPC(s_ret_buffer)};
 
 		const auto op = static_cast<ProbeOpcode>(command.front());
+		const u8 op_byte = static_cast<u8>(op);
 		if (op == ProbeOpcode::GetProbeCapabilities)
 		{
 			if (command.size() != 1)
+			{
+				SetLastProbeError(ProbeErrorCode::InvalidArg, op_byte, "GetProbeCapabilities takes no arguments.", GetSessionEpoch());
 				return {5, MakeFailIPC(s_ret_buffer)};
+			}
 			std::vector<u8> reply(5);
 			BuildProbeCapabilitiesPayload(reply);
+			const u32 size = static_cast<u32>(reply.size());
+			MakeOkIPC(reply, size);
+			return {static_cast<int>(size), std::move(reply)};
+		}
+		if (op == ProbeOpcode::GetLastProbeError)
+		{
+			if (command.size() > 2 || (command.size() == 2 && command[1] > 1u))
+			{
+				SetLastProbeError(ProbeErrorCode::InvalidArg, op_byte, "Invalid GetLastProbeError arguments.", GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+			const bool clear_after = (command.size() == 2 && command[1] == 1u);
+			std::vector<u8> reply(5);
+			BuildLastProbeErrorPayload(reply, clear_after);
 			const u32 size = static_cast<u32>(reply.size());
 			MakeOkIPC(reply, size);
 			return {static_cast<int>(size), std::move(reply)};
@@ -2312,15 +3109,29 @@ namespace PINEServer
 		{
 			std::vector<u8> reply(5);
 			if (!ParseOverlayCommandDirect(command, reply))
+			{
+				SetLastProbeError(ProbeErrorCode::InvalidArg, op_byte, "Invalid overlay command.", GetSessionEpoch());
 				return {5, MakeFailIPC(s_ret_buffer)};
+			}
 			const u32 size = static_cast<u32>(reply.size());
 			MakeOkIPC(reply, size);
 			return {static_cast<int>(size), std::move(reply)};
 		}
 
-		const size_t max_cmd_size = (op == ProbeOpcode::SetPadSchedule) ? 1024 : (op == ProbeOpcode::SetGSPrimRing ? 128 : 32);
-		if (command.size() > max_cmd_size || !VMManager::HasValidVM())
+		const size_t max_cmd_size =
+			(op == ProbeOpcode::WriteMemoryBulk) ? (MAX_IPC_SIZE - 4) :
+			((op == ProbeOpcode::SetPadSchedule || op == ProbeOpcode::SaveStateSync || op == ProbeOpcode::LoadStateSync) ? 1024 :
+			((op == ProbeOpcode::SetGSPrimRing) ? 128 : 32));
+		if (command.size() > max_cmd_size)
+		{
+			SetLastProbeError(ProbeErrorCode::TooLarge, op_byte, "Probe command exceeds maximum size.", GetSessionEpoch());
 			return {5, MakeFailIPC(s_ret_buffer)};
+		}
+		if (!VMManager::HasValidVM())
+		{
+			SetLastProbeError(ProbeErrorCode::VmNotRunning, op_byte, "Virtual machine is not running.", GetSessionEpoch());
+			return {5, MakeFailIPC(s_ret_buffer)};
+		}
 
 		struct Request
 		{
@@ -2329,29 +3140,65 @@ namespace PINEServer
 			bool done = false;
 			bool cancelled = false;
 			bool ok = false;
+			ProbeErrorCode error_code = ProbeErrorCode::None;
+			std::string error_msg;
 			std::vector<u8> reply = std::vector<u8>(5);
 		};
 		auto request = std::make_shared<Request>();
+		{
+			const std::lock_guard cleanup_lock(s_cleanup_mutex);
+			if (s_end.load(std::memory_order_acquire))
+			{
+				SetLastProbeError(ProbeErrorCode::VmNotRunning, op_byte, "PINE server is shutting down.", GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+			s_cancel_inflight_command = [request] {
+				const std::lock_guard lock(request->mutex);
+				request->cancelled = true;
+				request->completed.notify_all();
+			};
+		}
 		Host::RunOnCPUThread([request, bytes = std::vector<u8>(command.begin(), command.end())] {
 			const std::lock_guard lock(request->mutex);
 			if (request->cancelled || s_end.load(std::memory_order_acquire))
 				return;
-			request->ok = ExecuteProbeCommand(bytes, request->reply);
+			request->ok = ExecuteProbeCommand(bytes, request->reply, request->error_code, request->error_msg);
 			request->done = true;
 			request->completed.notify_one();
 		});
 
 		// The emulation thread may be stopping PINE and waiting to join this thread.
 		std::unique_lock lock(request->mutex);
-		const auto wait_ms = (op == ProbeOpcode::SaveRamSnapshot || op == ProbeOpcode::LoadRamSnapshot) ? std::chrono::milliseconds(5000) :
-			((op == ProbeOpcode::CaptureGSFrame) ? std::chrono::milliseconds(3000) : std::chrono::milliseconds(2500));
-		if (!request->completed.wait_for(lock, wait_ms, [&request] { return request->done; }))
-		{
+		const auto wait_ms =
+			(op == ProbeOpcode::SaveStateSync || op == ProbeOpcode::LoadStateSync) ? std::chrono::milliseconds(15000) :
+			((op == ProbeOpcode::SaveRamSnapshot || op == ProbeOpcode::LoadRamSnapshot) ? std::chrono::milliseconds(5000) :
+			((op == ProbeOpcode::CaptureGSFrame) ? std::chrono::milliseconds(3000) : std::chrono::milliseconds(2500)));
+		const bool finished = request->completed.wait_for(lock, wait_ms, [&request] {
+			return request->done || request->cancelled || s_end.load(std::memory_order_acquire);
+		});
+		const bool done = request->done;
+		const bool shutdown_now = s_end.load(std::memory_order_acquire) || request->cancelled;
+		if (!done)
 			request->cancelled = true;
+		lock.unlock();
+		{
+			const std::lock_guard cleanup_lock(s_cleanup_mutex);
+			s_cancel_inflight_command = nullptr;
+		}
+		if (!finished || !done)
+		{
+			SetLastProbeError(
+				shutdown_now ? ProbeErrorCode::VmNotRunning : ProbeErrorCode::Timeout,
+				op_byte,
+				shutdown_now ? "PINE server is shutting down." : "Timed out waiting for CPU thread.",
+				GetSessionEpoch());
 			return {5, MakeFailIPC(s_ret_buffer)};
 		}
 		if (!request->ok)
+		{
+			SetLastProbeError(request->error_code, op_byte, request->error_msg.empty() ? "Probe command rejected." : request->error_msg, GetSessionEpoch());
 			return {5, MakeFailIPC(s_ret_buffer)};
+		}
 
 		const u32 size = static_cast<u32>(request->reply.size());
 		MakeOkIPC(request->reply, size);
@@ -2370,6 +3217,7 @@ void PINEServer::MainLoop()
 
 		bool used_probe = false;
 		ClientLoop(used_probe);
+		ClearLastProbeError();
 		if (used_probe)
 		{
 			ProbeOverlayUI::Clear();
@@ -2378,14 +3226,28 @@ void PINEServer::MainLoop()
 			ClearRingRamConfig();
 			ClearAllRamSnapshots();
 			ResetProbeWatches(true);
-			Host::RunOnCPUThread([] {
-				SPU2::ResetProbe();
-				Pad::ResetAllProbePadStateOnDiscontinuity();
-				u8 active_tmp = 0;
-				u8 state_tmp = 0;
-				ProbeEETrace::ResetExecTaps(true, active_tmp, state_tmp);
-				ProbeEETrace::ResetHwWatchpoints(true, active_tmp, state_tmp);
-			});
+			if (!s_end.load(std::memory_order_acquire))
+			{
+				RunCancellableDisconnectCleanup(
+					[](const std::shared_ptr<DisconnectCleanupRequest>& req) {
+						Host::RunOnCPUThread([req] {
+							const std::lock_guard lock(req->mutex);
+							if (req->cancelled || s_end.load(std::memory_order_acquire))
+								return;
+							RestoreSpeedOverrideIfActive();
+							SPU2::ResetProbe();
+							Pad::ResetAllProbePadStateOnDiscontinuity();
+							u8 active_tmp = 0;
+							u8 state_tmp = 0;
+							ProbeEETrace::ResetExecTaps(true, active_tmp, state_tmp);
+							ProbeEETrace::ResetHwWatchpoints(true, active_tmp, state_tmp);
+							req->done = true;
+							req->cv.notify_one();
+						});
+					},
+					std::chrono::milliseconds(2500),
+					&s_end);
+			}
 		}
 
 		Console.WriteLn("PINE: Client disconnected.");
@@ -2432,8 +3294,7 @@ void PINEServer::ClientLoop(bool& used_probe)
 			const auto command = ipc_buffer_span.subspan(4, end_length - 4);
 			if (!command.empty() && IsProbeOpcode(command.front()))
 			{
-				const auto op = static_cast<ProbeOpcode>(command.front());
-				if (!IsReadOnlyProbeOpcode(op))
+				if (!IsReadOnlyProbeCommand(command))
 					used_probe = true;
 				res = ParseProbeCommand(command);
 			}
@@ -2453,7 +3314,15 @@ void PINEServer::ClientLoop(bool& used_probe)
 
 void PINEServer::Deinitialize()
 {
-	s_end.store(true, std::memory_order_release);
+	std::function<void()> cancel_inflight;
+	{
+		const std::lock_guard lock(s_cleanup_mutex);
+		s_end.store(true, std::memory_order_release);
+		cancel_inflight = std::move(s_cancel_inflight_command);
+	}
+	if (cancel_inflight)
+		cancel_inflight();
+	CancelPendingDisconnectCleanup();
 
 #ifndef _WIN32
 	if (!s_socket_name.empty())
@@ -2478,6 +3347,8 @@ void PINEServer::Deinitialize()
 	if (s_thread.joinable())
 		s_thread.join();
 
+	RestoreSpeedOverrideIfActive();
+	ClearLastProbeError();
 	ClearRingRamConfig();
 	ClearAllRamSnapshots();
 }

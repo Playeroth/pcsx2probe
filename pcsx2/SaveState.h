@@ -59,6 +59,7 @@ extern bool SaveState_ZipToDisk(
 	std::unique_ptr<ArchiveEntryList> srclist, std::unique_ptr<SaveStateScreenshotData> screenshot,
 	const char* filename, Error* error);
 extern bool SaveState_ReadScreenshot(const std::string& filename, u32* out_width, u32* out_height, std::vector<u32>* out_pixels);
+extern bool SaveState_ValidateArchive(const std::string& filename, Error* error);
 extern bool SaveState_UnzipFromDisk(const std::string& filename, Error* error);
 
 // --------------------------------------------------------------------------------------
@@ -73,7 +74,12 @@ public:
 	using VmStateBuffer = std::vector<u8>;
 
 protected:
+	static inline VmStateBuffer s_empty_ro_buffer;
+
 	VmStateBuffer& m_memory;
+	const u8* m_ro_data = nullptr;
+	size_t m_ro_size = 0;
+	bool m_is_ro_span = false;
 
 	u32 m_version = 0;		// version of the savestate being loaded.
 
@@ -81,8 +87,12 @@ protected:
 
 	bool m_error = false; // error occurred while reading/writing
 
+	const u8* GetReadData() const { return m_is_ro_span ? m_ro_data : m_memory.data(); }
+	size_t GetReadSize() const { return m_is_ro_span ? m_ro_size : m_memory.size(); }
+
 public:
 	SaveStateBase(VmStateBuffer& memblock);
+	SaveStateBase(const u8* data, size_t size);
 	virtual ~SaveStateBase() = default;
 
 	__fi bool HasError() const { return m_error; }
@@ -165,6 +175,7 @@ public:
 
 	u8* GetBlockPtr()
 	{
+		pxAssert(IsSaving());
 		return &m_memory[m_idx];
 	}
 
@@ -352,6 +363,7 @@ class memLoadingState final : public SaveStateBase
 {
 public:
 	memLoadingState(const VmStateBuffer& load_from);
+	memLoadingState(const u8* data, size_t size);
 	~memLoadingState() override = default;
 
 	void FreezeMem(void* data, int size) override;

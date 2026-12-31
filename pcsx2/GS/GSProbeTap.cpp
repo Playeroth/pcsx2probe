@@ -36,14 +36,14 @@ namespace GSProbeTap
 		}
 
 		FrameSnapshot s_building;
-		FrameSnapshot s_committed;
+		std::shared_ptr<const FrameSnapshot> s_committed;
 
 		bool s_ring_enabled = false;
 		u16 s_ring_capacity = 0;
 		bool s_ring_skip_empty = false;
 		u32 s_ring_dropped_frames = 0;
 		RamSampleCallback s_ring_ram_cb = nullptr;
-		std::deque<FrameSnapshot> s_ring_frames;
+		std::deque<std::shared_ptr<const FrameSnapshot>> s_ring_frames;
 
 		Vertex ConvertVertex(const GSVertex& v, const GSState& state, bool is_sprite_first, const GSVertex* sprite_second)
 		{
@@ -119,13 +119,13 @@ namespace GSProbeTap
 		{
 			s_enabled.store(false, std::memory_order_release);
 			s_config_state.store(PackConfigState(next_gen, static_cast<u32>(prev_state)), std::memory_order_release);
-			s_committed = FrameSnapshot{};
+			s_committed.reset();
 			return s_frame_seq;
 		}
 		const u8 eff_mask = prim_mask ? prim_mask : 0x7F;
 		const u16 eff_max = std::clamp<u16>(max_prims ? max_prims : DEFAULT_MAX_PRIMS, 1, HARD_MAX_PRIMS);
 		s_config_state.store(PackConfigState(next_gen, PackConfig(eff_mask, flags, eff_max)), std::memory_order_release);
-		s_committed = FrameSnapshot{};
+		s_committed.reset();
 		s_enabled.store(true, std::memory_order_release);
 		return s_frame_seq;
 	}
@@ -165,7 +165,7 @@ namespace GSProbeTap
 		const u64 prev_state = s_config_state.load(std::memory_order_relaxed);
 		const u32 next_gen = static_cast<u32>(prev_state >> 32) + 1u;
 		s_config_state.store(PackConfigState(next_gen, static_cast<u32>(prev_state)), std::memory_order_release);
-		s_committed = FrameSnapshot{};
+		s_committed.reset();
 		s_ring_frames.clear();
 		s_ring_dropped_frames = 0;
 	}
@@ -333,25 +333,29 @@ namespace GSProbeTap
 		s_building.gs_vsync_count = gs_vsync_count;
 		s_building.flags = static_cast<u8>((static_cast<u32>(cfg_state) >> 8) & 0xFFu);
 		s_building.frame_seq = ++s_frame_seq;
+		if (s_ring_enabled && s_ring_ram_cb)
+			s_ring_ram_cb(s_building.ee_cycle, s_building.ram_blob);
+
+		auto committed = std::make_shared<const FrameSnapshot>(std::move(s_building));
+		s_building = FrameSnapshot{};
+		s_ring_head = 0;
+
 		if (s_ring_enabled)
 		{
-			if (s_ring_ram_cb)
-				s_ring_ram_cb(s_building.ee_cycle, s_building.ram_blob);
 			if (s_ring_frames.size() >= s_ring_capacity)
 			{
 				s_ring_frames.pop_front();
 				s_ring_dropped_frames++;
 			}
-			s_ring_frames.push_back(s_building);
+			s_ring_frames.push_back(committed);
 		}
-		std::swap(s_committed, s_building);
-		reset_building();
+		s_committed = std::move(committed);
 	}
 
-	void ReadLatestFrame(FrameSnapshot& out)
+	std::shared_ptr<const FrameSnapshot> ReadLatestFrame()
 	{
 		std::lock_guard lock(s_mutex);
-		out = s_committed;
+		return s_committed;
 	}
 
 	RingPopResult PopRingFrame()
@@ -361,9 +365,9 @@ namespace GSProbeTap
 		res.ring_dropped_frames = s_ring_dropped_frames;
 		if (!s_ring_frames.empty())
 		{
-			res.has_frame = true;
 			res.frame = std::move(s_ring_frames.front());
 			s_ring_frames.pop_front();
+			res.has_frame = (res.frame != nullptr);
 		}
 		res.buffered_remaining = static_cast<u32>(s_ring_frames.size());
 		return res;

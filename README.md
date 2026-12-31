@@ -47,6 +47,31 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 | `0x9D` | `ResetMemoryWatches` | Clear ring/counters (`mode=0`) or disarm all watches and clear ring/counters (`mode=1`). |
 | `0x9E` | `ReadVoiceEventsEx` | Cursor-based SPU2 voice event read stamped with `session_epoch`, `spu2_epoch`, `next_cursor`, `lost_events`, and `reset_count`. |
 | `0x9F` | `ReadMixTraceEx` | `session_epoch`-stamped SPU2 mix trace read alongside `0x89`/`0x8A`. |
+| `0xA0` | `SetExecTap` | Arm, update, or remove a non-halting EE execution call-tap slot. |
+| `0xA1` | `ReadExecTrace` | Drain or peek EE execution call-tap events and ring integrity counters. |
+| `0xA2` | `ResetExecTaps` | Clear execution tap ring or disarm all execution taps. |
+| `0xA3` | `SetHwWatchpoint` | Arm, update, or remove a non-halting EE hardware memory watchpoint. |
+| `0xA4` | `ReadHwWatchEvents` | Drain or peek EE hardware watchpoint events and ring integrity counters. |
+| `0xA5` | `ResetHwWatchpoints` | Clear hardware watchpoint ring or disarm all watchpoints. |
+| `0xA6` | `SetGSPrimRing` | Enable/configure the GS primitive ring buffer and optional sampled EE RAM ranges. |
+| `0xA7` | `ReadGSPrimRingFrame` | Pop the oldest buffered GS primitive frame and attached EE RAM snapshot. |
+| `0xA8` | `SaveRamSnapshot` | Capture an in-memory savestate snapshot into slot `0..31` (up to 16 active). |
+| `0xA9` | `LoadRamSnapshot` | Restore an in-memory savestate snapshot via zero-copy spans and bump `session_epoch`. |
+| `0xAA` | `ClearRamSnapshots` | Clear one in-memory snapshot slot or all active snapshot slots. |
+| `0xAB` | `ReadSPU2ProbeStatus` | Read SPU2 probe lifecycle status, overflow/discontinuity reason, and loss counters. |
+| `0xAC` | `GetLastProbeError` | Read (and optionally clear) the structured last probe error code, opcode, epoch, and UTF-8 message. |
+| `0xAD` | `SetSpeedMode` | Set runtime speed mode (`Nominal`/`Turbo`/`Slomo`/`Unlimited`) and optional scalar (`[0.05, 10.0]`, in-memory only; unconditionally restored on disconnect/deinit). |
+| `0xAE` | `SaveStateSync` | Synchronously save state (`zip_on_thread=false`) to slot `0..10` or explicit UTF-8 path with optional backup flag (`backup_used` reflects whether backup was requested). |
+| `0xAF` | `LoadStateSync` | Preflight-validate archive, then synchronously load state from slot `0..10` or explicit UTF-8 path without resetting the VM on missing/bad files. |
+| `0xB0` | `ReadMemoryBulk` | Bulk read up to `1,999,936` bytes from EE Main RAM (`0`), IOP RAM (`1`), or SPU2 RAM (`2`, byte offset). |
+| `0xB1` | `WriteMemoryBulk` | Bulk write up to `649,983` bytes to EE Main RAM (`0`), IOP RAM (`1`), or SPU2 RAM (`2`, byte offset) with optional `clear_icache` (EE/IOP only). |
+
+### Machine-Readable Schema & Agent vs Human-Only Opcodes
+
+- A machine-readable protocol manifest lives at `tools/pine_probe/protocol_schema.json` (also printed by `python tools/pine_probe/probe.py --schema`).
+- **Human-only detached overlay opcodes** (`0x8E` `SetProbeOverlay`, `0x8F` `PollProbeOverlay`, `0x96` `SetProbeOverlayControls`, `0x97` `PollProbeOverlayControls`) are marked `agent_facing: false` in `protocol_schema.json` and are intended for interactive UI tools rather than automated agents.
+- **Structured `ProbeErrorCode` values (`0xAC`):** `0 = None`, `1 = InvalidArg`, `2 = VmNotRunning`, `3 = Busy`, `4 = Timeout`, `5 = TooLarge`, `6 = IoError`, `7 = CorruptOrInvalidState`, `8 = UnsupportedInMode`, `9 = InternalError`. The bare 5-byte `0xFF` failure frame is preserved; follow up with `0xAC` for details (cleared on disconnect).
+- **Bulk write framing limit:** `MAX_IPC_SIZE = 650,000` bytes and `MAX_IPC_RETURN_SIZE = 2,000,000` bytes. `WriteMemoryBulk` (`0xB1`) supports up to **`649,983` payload bytes** (`4B length + 1B opcode + 12B header + payload <= 650,000`). Frames exceeding `650,000` bytes are rejected by `ValidateFrameLength` and the connection is closed per PINE framing.
 
 ### Remote Probe Window Protocol (`0x8E` / `0x8F`)
 
@@ -72,7 +97,7 @@ All upstream PINE opcodes are preserved (`MsgRead8/16/32/64`, `MsgWrite8/16/32/6
 .\tools\build_probe.ps1
 ```
 
-Builds `pcsx2-qt` (`Release`) from `build-msvc` and copies `pcsx2-qt.exe` to `build\probe-runtime-pad-override\pcsx2-qtx64.exe`.
+Builds `pcsx2-qt` (`Release`), `common_test`, and `core_test` from `build-msvc` and runs all C++ and Python probe validation gates. Pass `-Deploy` to copy `pcsx2-qt.exe` to `build\probe-runtime-pad-override\pcsx2-qtx64.exe` (or `-DeployDir`).
 
 ---
 

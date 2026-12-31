@@ -6,6 +6,7 @@
 #include "common/Pcsx2Types.h"
 
 #include <atomic>
+#include <memory>
 #include <vector>
 
 class GSState;
@@ -68,7 +69,7 @@ namespace GSProbeTap
 	struct RingPopResult
 	{
 		bool has_frame = false;
-		FrameSnapshot frame;
+		std::shared_ptr<const FrameSnapshot> frame;
 		u32 buffered_remaining = 0;
 		u32 ring_dropped_frames = 0;
 	};
@@ -87,6 +88,6 @@ namespace GSProbeTap
 	void OnStateDiscontinuity();
 	void RecordFlush(const GSState& state, const void* vertices, const u16* indices, u32 index_count);
 	void OnVSync(const GSPrivRegSet* regs, u32 gs_vsync_count, bool idle_frame);
-	void ReadLatestFrame(FrameSnapshot& out);
+	std::shared_ptr<const FrameSnapshot> ReadLatestFrame();
 	RingPopResult PopRingFrame();
 } // namespace GSProbeTap

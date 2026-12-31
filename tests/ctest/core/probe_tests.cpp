@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "Config.h"
 #include "DebugTools/Breakpoints.h"
 #include "GS/GSProbeTap.h"
 #include "IopMem.h"
@@ -8,16 +9,25 @@
 #include "PINE.h"
 #include "ProbeEETrace.h"
 #include "R5900.h"
+#include "SaveState.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Pad/PadDualshock2.h"
 #include "SPU2/defs.h"
 #include "SPU2/spu2.h"
 #include "StateWrapper.h"
 #include "VU.h"
+#include "common/Error.h"
 #include "common/MemorySettingsInterface.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -481,22 +491,21 @@ TEST(ProbeGS, DiscontinuityInvalidatesCommittedAndRingFramesPreservingMonotonicS
 	GSProbeTap::OnVSync(nullptr, 10u, false);
 	GSProbeTap::OnVSync(nullptr, 11u, false);
 
-	GSProbeTap::FrameSnapshot before_snap;
-	GSProbeTap::ReadLatestFrame(before_snap);
-	ASSERT_GT(before_snap.frame_seq, 0u);
-	ASSERT_EQ(before_snap.ee_cycle, 111111ULL);
-	const u32 pre_restore_seq = before_snap.frame_seq;
+	const std::shared_ptr<const GSProbeTap::FrameSnapshot> before_snap = GSProbeTap::ReadLatestFrame();
+	ASSERT_NE(before_snap, nullptr);
+	ASSERT_GT(before_snap->frame_seq, 0u);
+	ASSERT_EQ(before_snap->ee_cycle, 111111ULL);
+	const u32 pre_restore_seq = before_snap->frame_seq;
 
 	// Timeline discontinuity (savestate / RAM snapshot load or VM reset) must flush stale committed and ring frames.
 	PINEServer::NotifyProbeWatchDiscontinuity();
 
-	GSProbeTap::FrameSnapshot after_snap;
-	GSProbeTap::ReadLatestFrame(after_snap);
-	EXPECT_EQ(after_snap.frame_seq, 0u);
-	EXPECT_TRUE(after_snap.ram_blob.empty());
+	const std::shared_ptr<const GSProbeTap::FrameSnapshot> after_snap = GSProbeTap::ReadLatestFrame();
+	EXPECT_EQ(after_snap, nullptr);
 
 	const GSProbeTap::RingPopResult popped = GSProbeTap::PopRingFrame();
 	EXPECT_FALSE(popped.has_frame);
+	EXPECT_EQ(popped.frame, nullptr);
 	EXPECT_EQ(popped.buffered_remaining, 0u);
 	EXPECT_EQ(popped.ring_dropped_frames, 0u);
 
@@ -509,9 +518,62 @@ TEST(ProbeGS, DiscontinuityInvalidatesCommittedAndRingFramesPreservingMonotonicS
 	GSProbeTap::OnVSync(nullptr, 13u, false);
 	const GSProbeTap::RingPopResult post_pop = GSProbeTap::PopRingFrame();
 	ASSERT_TRUE(post_pop.has_frame);
-	EXPECT_GT(post_pop.frame.frame_seq, pre_restore_seq);
-	EXPECT_EQ(post_pop.frame.ee_cycle, 222222ULL);
-	EXPECT_EQ(post_pop.frame.ram_blob, g_test_ram_blob);
+	ASSERT_NE(post_pop.frame, nullptr);
+	EXPECT_GT(post_pop.frame->frame_seq, pre_restore_seq);
+	EXPECT_EQ(post_pop.frame->ee_cycle, 222222ULL);
+	EXPECT_EQ(post_pop.frame->ram_blob, g_test_ram_blob);
+
+	GSProbeTap::SetRingConfig(false, 0, false, nullptr);
+	GSProbeTap::SetConfig(false, 0x7F, 0, 1024);
+}
+
+TEST(ProbeGS, SharedSnapshotNoDeepCopyAndDiscontinuity)
+{
+	GSProbeTap::SetConfig(true, 0x7F, 0, 64);
+	GSProbeTap::SetRingConfig(true, 4, false, &TestRingRamCallback);
+	GSProbeTap::OnVSync(nullptr, 0u, false); // resync generation after SetConfig
+
+	g_test_ram_cycle = 1001ULL;
+	g_test_ram_blob = {1u, 2u, 3u, 4u};
+	GSProbeTap::OnVSync(nullptr, 1u, false);
+
+	const std::shared_ptr<const GSProbeTap::FrameSnapshot> latest1 = GSProbeTap::ReadLatestFrame();
+	const GSProbeTap::RingPopResult pop1 = GSProbeTap::PopRingFrame();
+	ASSERT_NE(latest1, nullptr);
+	ASSERT_TRUE(pop1.has_frame);
+	ASSERT_NE(pop1.frame, nullptr);
+	EXPECT_EQ(latest1.get(), pop1.frame.get());
+	EXPECT_EQ(latest1->ram_blob, (std::vector<u8>{1u, 2u, 3u, 4u}));
+
+	// Next frame must start from a freshly reset s_building while previous shared snapshot stays intact.
+	g_test_ram_cycle = 2002ULL;
+	g_test_ram_blob = {5u, 6u};
+	GSProbeTap::OnVSync(nullptr, 2u, false);
+
+	const std::shared_ptr<const GSProbeTap::FrameSnapshot> latest2 = GSProbeTap::ReadLatestFrame();
+	const GSProbeTap::RingPopResult pop2 = GSProbeTap::PopRingFrame();
+	ASSERT_NE(latest2, nullptr);
+	ASSERT_TRUE(pop2.has_frame);
+	ASSERT_NE(pop2.frame, nullptr);
+	EXPECT_EQ(latest2.get(), pop2.frame.get());
+	EXPECT_NE(latest2.get(), latest1.get());
+	EXPECT_EQ(latest2->frame_seq, latest1->frame_seq + 1u);
+	EXPECT_EQ(latest2->ram_blob, (std::vector<u8>{5u, 6u}));
+	EXPECT_EQ(latest1->ram_blob, (std::vector<u8>{1u, 2u, 3u, 4u}));
+
+	// Discontinuity clears both committed and ring pointers while preserving monotonic frame_seq.
+	const u32 seq_before = latest2->frame_seq;
+	PINEServer::NotifyProbeWatchDiscontinuity();
+	EXPECT_EQ(GSProbeTap::ReadLatestFrame(), nullptr);
+	const GSProbeTap::RingPopResult disc_pop = GSProbeTap::PopRingFrame();
+	EXPECT_FALSE(disc_pop.has_frame);
+	EXPECT_EQ(disc_pop.frame, nullptr);
+
+	GSProbeTap::OnVSync(nullptr, 3u, false); // resync gen
+	GSProbeTap::OnVSync(nullptr, 4u, false);
+	const std::shared_ptr<const GSProbeTap::FrameSnapshot> after = GSProbeTap::ReadLatestFrame();
+	ASSERT_NE(after, nullptr);
+	EXPECT_GT(after->frame_seq, seq_before);
 
 	GSProbeTap::SetRingConfig(false, 0, false, nullptr);
 	GSProbeTap::SetConfig(false, 0x7F, 0, 1024);
@@ -910,22 +972,30 @@ TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 	EXPECT_FALSE(PINEServer::ValidateFrameLength(0x80000000u));
 	EXPECT_FALSE(PINEServer::ValidateFrameLength(0xFFFFFFFFu));
 
-	// Dispatch boundaries include 0x80..0xab and reject out-of-range opcodes.
+	// Dispatch boundaries include 0x80..0xB1 and reject out-of-range opcodes.
 	EXPECT_FALSE(PINEServer::IsProbeOpcode(0x00u));
 	EXPECT_FALSE(PINEServer::IsProbeOpcode(0x7Fu));
 	EXPECT_TRUE(PINEServer::IsProbeOpcode(0x80u));
 	EXPECT_TRUE(PINEServer::IsProbeOpcode(0xAAu));
 	EXPECT_TRUE(PINEServer::IsProbeOpcode(0xABu));
-	EXPECT_FALSE(PINEServer::IsProbeOpcode(0xACu));
+	EXPECT_TRUE(PINEServer::IsProbeOpcode(0xACu));
+	EXPECT_TRUE(PINEServer::IsProbeOpcode(0xB1u));
+	EXPECT_FALSE(PINEServer::IsProbeOpcode(0xB2u));
 	EXPECT_FALSE(PINEServer::IsProbeOpcode(0xFFu));
 
 	// Read-only classification separates passive queries from stateful opcodes.
 	EXPECT_TRUE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::GetProbeCapabilities));
 	EXPECT_TRUE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::ReadEmulationClock));
 	EXPECT_TRUE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::ReadSPU2ProbeStatus));
+	EXPECT_TRUE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::GetLastProbeError));
+	EXPECT_TRUE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::ReadMemoryBulk));
 	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::SetPCMTap));
 	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::SetProbeOverlay));
 	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::LoadRamSnapshot));
+	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::SetSpeedMode));
+	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::SaveStateSync));
+	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::LoadStateSync));
+	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::WriteMemoryBulk));
 
 	// WriteEECode32 cache invalidation standardizes KSEG0/KSEG1 and covers delay-slot predecessor.
 	u32 start = 0;
@@ -954,7 +1024,7 @@ TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 	EXPECT_EQ(start, 0x00010004u);
 	EXPECT_EQ(dwords, 2u);
 
-	// Capability wire payload advertises 0xab and CAP_SPU2_PROBE_STATUS.
+	// Capability wire payload advertises 0xB1 and Phase 1 feature flags.
 	const u64 sess_epoch = PINEServer::BumpSessionEpoch();
 	std::vector<u8> caps_payload;
 	PINEServer::BuildProbeCapabilitiesPayload(caps_payload);
@@ -973,9 +1043,13 @@ TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 	std::memcpy(&wire_epoch, caps_payload.data() + 24, 8);
 	EXPECT_EQ(proto_ver, 1u);
 	EXPECT_EQ(min_op, 0x80u);
-	EXPECT_EQ(max_op, 0xABu);
-	EXPECT_NE(op_mask & (1ULL << (0xABu - 0x80u)), 0ULL);
+	EXPECT_EQ(max_op, 0xB1u);
+	EXPECT_EQ(op_mask, (1ULL << (0xB1u - 0x80u + 1u)) - 1ULL);
 	EXPECT_NE(feat_flags & PINEServer::CAP_SPU2_PROBE_STATUS, 0ULL);
+	EXPECT_NE(feat_flags & PINEServer::CAP_LAST_ERROR, 0ULL);
+	EXPECT_NE(feat_flags & PINEServer::CAP_SPEED_CONTROL, 0ULL);
+	EXPECT_NE(feat_flags & PINEServer::CAP_SYNC_SAVESTATE, 0ULL);
+	EXPECT_NE(feat_flags & PINEServer::CAP_BULK_MEMORY, 0ULL);
 	EXPECT_EQ(wire_epoch, sess_epoch);
 
 	// SPU2 probe status wire payload matches exact 68-byte <H4BH2Q11I layout.
@@ -1026,4 +1100,472 @@ TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 	EXPECT_EQ(sampled_cycle, 0ULL);
 	EXPECT_TRUE(sampled_blob.empty());
 	PINEServer::ClearRingRamConfig();
+}
+
+TEST(ProbePINE, ReadOnlyClassificationAndCommandPeek)
+{
+	const std::array<u8, 12> always_ro_ops{{0x80u, 0x82u, 0x87u, 0x92u, 0x94u, 0x95u, 0x99u, 0x9Au, 0x9Eu, 0xABu, 0xACu, 0xB0u}};
+	for (const u8 op : always_ro_ops)
+	{
+		const std::array<u8, 1> cmd{{op}};
+		EXPECT_TRUE(PINEServer::IsReadOnlyProbeCommand(cmd)) << "opcode 0x" << std::hex << int(op);
+	}
+
+	// 0x8B is read-only only with 1-byte read form; writing an input mask mutates state.
+	EXPECT_TRUE(PINEServer::IsReadOnlyProbeCommand(std::array<u8, 1>{{0x8Bu}}));
+	EXPECT_FALSE(PINEServer::IsReadOnlyProbeCommand(std::array<u8, 5>{{0x8Bu, 0x00u, 0x00u, 0x00u, 0x00u}}));
+
+	// 0x9C, 0xA1, 0xA4 are read-only only in exact 5-byte peek-without-unfreeze form.
+	for (const u8 op : {u8(0x9Cu), u8(0xA1u), u8(0xA4u)})
+	{
+		EXPECT_TRUE(PINEServer::IsReadOnlyProbeCommand(std::array<u8, 5>{{op, 0x10u, 0x00u, 0x01u, 0x00u}}));
+		EXPECT_FALSE(PINEServer::IsReadOnlyProbeCommand(std::array<u8, 5>{{op, 0x10u, 0x00u, 0x00u, 0x00u}}));
+		EXPECT_FALSE(PINEServer::IsReadOnlyProbeCommand(std::array<u8, 5>{{op, 0x10u, 0x00u, 0x03u, 0x00u}}));
+		EXPECT_FALSE(PINEServer::IsReadOnlyProbeCommand(std::array<u8, 5>{{op, 0x10u, 0x00u, 0x01u, 0x01u}}));
+		EXPECT_FALSE(PINEServer::IsReadOnlyProbeCommand(std::array<u8, 4>{{op, 0x10u, 0x00u, 0x01u}}));
+		EXPECT_FALSE(PINEServer::IsReadOnlyProbeCommand(std::array<u8, 6>{{op, 0x10u, 0x00u, 0x01u, 0x00u, 0x00u}}));
+	}
+
+	// Mutating opcodes and empty spans return false.
+	EXPECT_FALSE(PINEServer::IsReadOnlyProbeCommand({}));
+	for (const u8 op : {u8(0x81u), u8(0x90u), u8(0x98u), u8(0xA8u), u8(0xA9u), u8(0xADu), u8(0xAEu), u8(0xAFu), u8(0xB1u)})
+		EXPECT_FALSE(PINEServer::IsReadOnlyProbeCommand(std::array<u8, 1>{{op}}));
+}
+
+TEST(ProbePINE, LastErrorSlotUtf8AndClear)
+{
+	PINEServer::ClearLastProbeError();
+	std::vector<u8> payload;
+	PINEServer::BuildLastProbeErrorPayload(payload, false);
+	ASSERT_EQ(payload.size(), 14u);
+	u16 err_code = 0xFFFFu;
+	u16 msg_len = 0xFFFFu;
+	u64 epoch = 0xFFFFu;
+	std::memcpy(&err_code, payload.data() + 0, 2);
+	std::memcpy(&epoch, payload.data() + 4, 8);
+	std::memcpy(&msg_len, payload.data() + 12, 2);
+	EXPECT_EQ(err_code, static_cast<u16>(PINEServer::ProbeErrorCode::None));
+	EXPECT_EQ(payload[2], 0u);
+	EXPECT_EQ(payload[3], 0u);
+	EXPECT_EQ(epoch, 0ULL);
+	EXPECT_EQ(msg_len, 0u);
+
+	// 254 ASCII bytes + 3-byte UTF-8 sequence must truncate before the 3-byte codepoint (254 bytes, no split).
+	std::string long_utf8(254, 'a');
+	long_utf8 += "\xE2\x80\xA6";
+	long_utf8 += "tail";
+	PINEServer::SetLastProbeError(PINEServer::ProbeErrorCode::InvalidArg, 0xB0u, long_utf8, 42ULL);
+
+	// Peek preserves the stored error.
+	payload.clear();
+	PINEServer::BuildLastProbeErrorPayload(payload, false);
+	ASSERT_EQ(payload.size(), 14u + 254u);
+	std::memcpy(&err_code, payload.data() + 0, 2);
+	std::memcpy(&epoch, payload.data() + 4, 8);
+	std::memcpy(&msg_len, payload.data() + 12, 2);
+	EXPECT_EQ(err_code, static_cast<u16>(PINEServer::ProbeErrorCode::InvalidArg));
+	EXPECT_EQ(payload[2], 0xB0u);
+	EXPECT_EQ(payload[3], 0u);
+	EXPECT_EQ(epoch, 42ULL);
+	EXPECT_EQ(msg_len, 254u);
+	EXPECT_EQ(payload.back(), 'a');
+
+	// Read with clear=true returns the error once and resets the slot afterward.
+	payload.clear();
+	PINEServer::BuildLastProbeErrorPayload(payload, true);
+	ASSERT_EQ(payload.size(), 14u + 254u);
+
+	payload.clear();
+	PINEServer::BuildLastProbeErrorPayload(payload, false);
+	ASSERT_EQ(payload.size(), 14u);
+	std::memcpy(&err_code, payload.data() + 0, 2);
+	std::memcpy(&msg_len, payload.data() + 12, 2);
+	EXPECT_EQ(err_code, static_cast<u16>(PINEServer::ProbeErrorCode::None));
+	EXPECT_EQ(payload[2], 0u);
+	EXPECT_EQ(msg_len, 0u);
+}
+
+TEST(ProbePINE, BulkMemoryBoundsAndClearRange)
+{
+	u32 out_off = 0;
+	PINEServer::ProbeErrorCode err = PINEServer::ProbeErrorCode::None;
+
+	// Valid EE physical, KSEG0, KSEG1 reads and writes.
+	EXPECT_TRUE(PINEServer::ValidateBulkMemoryRequest(0u, 0x00100000u, 64u, false, 0u, out_off, err));
+	EXPECT_EQ(out_off, 0x00100000u);
+	EXPECT_TRUE(PINEServer::ValidateBulkMemoryRequest(0u, 0x80100000u, 64u, true, 0x01u, out_off, err));
+	EXPECT_EQ(out_off, 0x00100000u);
+	EXPECT_TRUE(PINEServer::ValidateBulkMemoryRequest(0u, 0xA0100000u, 64u, false, 0u, out_off, err));
+	EXPECT_EQ(out_off, 0x00100000u);
+
+	// Exact EE end boundary succeeds; 1 byte past fails.
+	EXPECT_TRUE(PINEServer::ValidateBulkMemoryRequest(0u, Ps2MemSize::ExposedRam - 16u, 16u, false, 0u, out_off, err));
+	EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(0u, Ps2MemSize::ExposedRam - 15u, 16u, false, 0u, out_off, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+
+	// Reject out-of-range alias segments on EE and IOP.
+	for (const u32 bad_addr : {0x20000000u, 0x40000000u, 0xC0000000u})
+	{
+		EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(0u, bad_addr, 4u, false, 0u, out_off, err));
+		EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+		EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(1u, bad_addr, 4u, false, 0u, out_off, err));
+		EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	}
+
+	// IOP and SPU2 domains validate exact limits; SPU2 does not mask high bits and rejects clear_icache.
+	EXPECT_TRUE(PINEServer::ValidateBulkMemoryRequest(1u, 0x80010000u, 16u, true, 0x01u, out_off, err));
+	EXPECT_EQ(out_off, 0x00010000u);
+	EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(1u, Ps2MemSize::ExposedIopRam, 1u, false, 0u, out_off, err));
+	EXPECT_TRUE(PINEServer::ValidateBulkMemoryRequest(2u, 0x1FFFF0u, 16u, false, 0u, out_off, err));
+	EXPECT_EQ(out_off, 0x1FFFF0u);
+	EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(2u, 0x200000u, 1u, false, 0u, out_off, err));
+	EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(2u, 0x80000000u, 4u, false, 0u, out_off, err));
+	EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(2u, 0x000000u, 4u, true, 0x01u, out_off, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+
+	// Unknown domain, zero size, unknown flags, and exact payload caps.
+	EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(3u, 0u, 4u, false, 0u, out_off, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(0u, 0u, 0u, false, 0u, out_off, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(0u, 0u, 4u, true, 0x02u, out_off, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(0u, 0u, 4u, false, 0x01u, out_off, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_TRUE(PINEServer::ValidateBulkMemoryRequest(0u, 0u, 649983u, true, 0u, out_off, err));
+	EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(0u, 0u, 649984u, true, 0u, out_off, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::TooLarge);
+	EXPECT_TRUE(PINEServer::ValidateBulkMemoryRequest(0u, 0u, 1999936u, false, 0u, out_off, err));
+	EXPECT_FALSE(PINEServer::ValidateBulkMemoryRequest(0u, 0u, 1999937u, false, 0u, out_off, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::TooLarge);
+
+	// Unaligned icache clear covers predecessor instruction and trailing partial dword.
+	u32 clear_start = 0;
+	u32 clear_dwords = 0;
+	PINEServer::ComputeWriteMemoryClearRange(0x00100001u, 4u, clear_start, clear_dwords);
+	EXPECT_EQ(clear_start, 0x000FFFFCu);
+	EXPECT_EQ(clear_dwords, 3u);
+	PINEServer::ComputeWriteMemoryClearRange(0x00000000u, 4u, clear_start, clear_dwords);
+	EXPECT_EQ(clear_start, 0x00000000u);
+	EXPECT_EQ(clear_dwords, 1u);
+	PINEServer::ComputeWriteMemoryClearRange(0x00100004u, 8u, clear_start, clear_dwords);
+	EXPECT_EQ(clear_start, 0x00100000u);
+	EXPECT_EQ(clear_dwords, 3u);
+}
+
+TEST(ProbePINE, RingRamBoundsValidation)
+{
+	std::vector<u32> offsets;
+
+	// Physical and KSEG0/KSEG1 aliases resolve to validated physical offsets.
+	const std::array<PINEServer::RingRamRange, 2> valid_ranges{{{0x80100400u, 4u}, {0xA0100800u, 8u}}};
+	EXPECT_TRUE(PINEServer::ValidateRingRamRanges(valid_ranges, offsets));
+	ASSERT_EQ(offsets.size(), 2u);
+	EXPECT_EQ(offsets[0], 0x00100400u);
+	EXPECT_EQ(offsets[1], 0x00100800u);
+
+	// MMIO, KSEG2, and past-end ranges fail closed.
+	for (const u32 bad_addr : {0x10000000u, 0x20000000u, 0x40000000u, 0xC0000000u, Ps2MemSize::ExposedRam})
+	{
+		const std::array<PINEServer::RingRamRange, 1> bad{{{bad_addr, 4u}}};
+		EXPECT_FALSE(PINEServer::ValidateRingRamRanges(bad, offsets));
+		EXPECT_FALSE(PINEServer::ConfigureRingRam(bad, true));
+	}
+
+	// Range crossing the end of EE RAM fails closed.
+	const std::array<PINEServer::RingRamRange, 1> crossing{{{Ps2MemSize::ExposedRam - 2u, 4u}}};
+	EXPECT_FALSE(PINEServer::ValidateRingRamRanges(crossing, offsets));
+	EXPECT_FALSE(PINEServer::ConfigureRingRam(crossing, true));
+
+	// Total bytes > 256 and range count > 8 fail closed.
+	const std::array<PINEServer::RingRamRange, 2> oversize{{{0x00100000u, 200u}, {0x00100100u, 57u}}};
+	EXPECT_FALSE(PINEServer::ValidateRingRamRanges(oversize, offsets));
+	std::array<PINEServer::RingRamRange, 9> too_many{};
+	EXPECT_FALSE(PINEServer::ValidateRingRamRanges(too_many, offsets));
+
+	// Valid KSEG0 range reads physical EE memory cleanly.
+	vtlb_memWrite<mem32_t>(0x00100500u, 0x11223344u);
+	cpuRegs.cycle = 555ULL;
+	const std::array<PINEServer::RingRamRange, 1> kseg0_ok{{{0x80100500u, 4u}}};
+	ASSERT_TRUE(PINEServer::ConfigureRingRam(kseg0_ok, true));
+	u64 sampled_cycle = 0;
+	std::vector<u8> sampled_blob;
+	PINEServer::SnapshotLatestRingRam(sampled_cycle, sampled_blob);
+	ASSERT_EQ(sampled_cycle, 555ULL);
+	ASSERT_EQ(sampled_blob.size(), 4u);
+	EXPECT_EQ(sampled_blob[0], 0x44u);
+	EXPECT_EQ(sampled_blob[3], 0x11u);
+	PINEServer::ClearRingRamConfig();
+}
+
+TEST(ProbePINE, SpeedModeValidationAndRestore)
+{
+	PINEServer::ProbeErrorCode err = PINEServer::ProbeErrorCode::None;
+
+	// Modes 0..3 with flags=0 succeed when Hardcore is inactive.
+	for (u8 mode = 0; mode <= 3; ++mode)
+		EXPECT_TRUE(PINEServer::ValidateSpeedModeRequest(mode, 0u, 0.0f, false, 1.0f, 2.0f, 0.5f, err));
+
+	// Reject out-of-range mode, unknown flags, and scalar on Unlimited.
+	EXPECT_FALSE(PINEServer::ValidateSpeedModeRequest(4u, 0u, 1.0f, false, 1.0f, 2.0f, 0.5f, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateSpeedModeRequest(0u, 0x02u, 1.0f, false, 1.0f, 2.0f, 0.5f, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateSpeedModeRequest(3u, 0x01u, 2.0f, false, 1.0f, 2.0f, 0.5f, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+
+	// Reject non-finite and out-of-[0.05, 10.0] scalars when flags & 0x01.
+	for (const float bad_scalar : {
+			 std::numeric_limits<float>::quiet_NaN(),
+			 std::numeric_limits<float>::infinity(),
+			 -std::numeric_limits<float>::infinity(),
+			 0.01f,
+			 0.0499f,
+			 10.001f,
+			 100.0f,
+		 })
+	{
+		EXPECT_FALSE(PINEServer::ValidateSpeedModeRequest(1u, 0x01u, bad_scalar, false, 1.0f, 2.0f, 0.5f, err));
+		EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	}
+	EXPECT_TRUE(PINEServer::ValidateSpeedModeRequest(2u, 0x01u, 0.05f, false, 1.0f, 2.0f, 0.5f, err));
+	EXPECT_TRUE(PINEServer::ValidateSpeedModeRequest(0u, 0x01u, 1.0f, false, 1.0f, 2.0f, 0.5f, err));
+	EXPECT_TRUE(PINEServer::ValidateSpeedModeRequest(1u, 0x01u, 10.0f, false, 1.0f, 2.0f, 0.5f, err));
+
+	// Hardcore checks effective target speed (including when flags == 0).
+	EXPECT_FALSE(PINEServer::ValidateSpeedModeRequest(2u, 0u, 0.0f, true, 1.0f, 2.0f, 0.5f, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::UnsupportedInMode);
+	EXPECT_TRUE(PINEServer::ValidateSpeedModeRequest(2u, 0x01u, 1.5f, true, 1.0f, 2.0f, 0.5f, err));
+	EXPECT_FALSE(PINEServer::ValidateSpeedModeRequest(0u, 0x01u, 0.99f, true, 1.0f, 2.0f, 0.5f, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::UnsupportedInMode);
+	EXPECT_TRUE(PINEServer::ValidateSpeedModeRequest(3u, 0u, 0.0f, true, 1.0f, 2.0f, 0.5f, err));
+
+	// Unconditional restore reverts runtime scalars even after subsequent changes and is idempotent.
+	const float orig_nom = EmuConfig.EmulationSpeed.NominalScalar;
+	const float orig_turbo = EmuConfig.EmulationSpeed.TurboScalar;
+	const float orig_slomo = EmuConfig.EmulationSpeed.SlomoScalar;
+	EmuConfig.EmulationSpeed.NominalScalar = 1.0f;
+	EmuConfig.EmulationSpeed.TurboScalar = 2.0f;
+	EmuConfig.EmulationSpeed.SlomoScalar = 0.5f;
+
+	PINEServer::SaveSpeedOverrideIfInactive();
+	EmuConfig.EmulationSpeed.NominalScalar = 1.25f;
+	EmuConfig.EmulationSpeed.TurboScalar = 4.0f;
+	EmuConfig.EmulationSpeed.SlomoScalar = 0.25f;
+	// Second snapshot call while active must not overwrite the original snapshot.
+	PINEServer::SaveSpeedOverrideIfInactive();
+	PINEServer::RestoreSpeedOverrideIfActive();
+	EXPECT_FLOAT_EQ(EmuConfig.EmulationSpeed.NominalScalar, 1.0f);
+	EXPECT_FLOAT_EQ(EmuConfig.EmulationSpeed.TurboScalar, 2.0f);
+	EXPECT_FLOAT_EQ(EmuConfig.EmulationSpeed.SlomoScalar, 0.5f);
+
+	// Calling restore again when inactive is a no-op.
+	EmuConfig.EmulationSpeed.TurboScalar = 3.0f;
+	PINEServer::RestoreSpeedOverrideIfActive();
+	EXPECT_FLOAT_EQ(EmuConfig.EmulationSpeed.TurboScalar, 3.0f);
+
+	EmuConfig.EmulationSpeed.NominalScalar = orig_nom;
+	EmuConfig.EmulationSpeed.TurboScalar = orig_turbo;
+	EmuConfig.EmulationSpeed.SlomoScalar = orig_slomo;
+}
+
+TEST(ProbePINE, SaveLoadSyncRequestValidation)
+{
+	auto make_req = [](u8 kind, u8 flags, s32 slot_or_reserved, std::string_view path) {
+		std::vector<u8> buf(8 + path.size(), 0);
+		buf[0] = kind;
+		buf[1] = flags;
+		std::memcpy(buf.data() + 2, &slot_or_reserved, 4);
+		const u16 path_len = static_cast<u16>(path.size());
+		std::memcpy(buf.data() + 6, &path_len, 2);
+		if (!path.empty())
+			std::memcpy(buf.data() + 8, path.data(), path.size());
+		return buf;
+	};
+
+	PINEServer::SaveLoadSyncParams out;
+	PINEServer::ProbeErrorCode err = PINEServer::ProbeErrorCode::None;
+
+	// Valid slot bounds 0..10 for save and load (including backup flag).
+	EXPECT_TRUE(PINEServer::ValidateSaveLoadSyncRequest(make_req(0u, 0u, 0, {}), false, out, err));
+	EXPECT_EQ(out.slot, 0);
+	EXPECT_FALSE(out.backup);
+	EXPECT_TRUE(PINEServer::ValidateSaveLoadSyncRequest(make_req(0u, 0x01u, 10, {}), true, out, err));
+	EXPECT_EQ(out.slot, 10);
+	EXPECT_TRUE(out.backup);
+
+	// Reject out-of-range slots, nonzero path on slot target, and unknown kind/flags.
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(make_req(0u, 0u, -1, {}), false, out, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(make_req(0u, 0u, 11, {}), true, out, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(make_req(0u, 0u, 1, "x.p2s"), false, out, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(make_req(2u, 0u, 0, {}), false, out, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(make_req(0u, 0x02u, 0, {}), false, out, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+
+	// Valid path target on save (with backup allowed) and load (backup rejected).
+	EXPECT_TRUE(PINEServer::ValidateSaveLoadSyncRequest(make_req(1u, 0x01u, 0, "state.p2s"), false, out, err));
+	EXPECT_EQ(out.path, "state.p2s");
+	EXPECT_TRUE(out.backup);
+	EXPECT_TRUE(PINEServer::ValidateSaveLoadSyncRequest(make_req(1u, 0u, 0, "state.p2s"), true, out, err));
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(make_req(1u, 0x01u, 0, "state.p2s"), true, out, err));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+
+	// Reject empty, >512, embedded NUL, nonzero reserved slot, and mismatched length.
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(make_req(1u, 0u, 0, {}), false, out, err));
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(make_req(1u, 0u, 0, std::string(513, 'a')), false, out, err));
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(make_req(1u, 0u, 0, std::string_view("ab\0cd", 5)), false, out, err));
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(make_req(1u, 0u, 1, "state.p2s"), false, out, err));
+	auto trailing = make_req(0u, 0u, 1, {});
+	trailing.push_back(0xAAu);
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(trailing, false, out, err));
+	auto truncated = make_req(1u, 0u, 0, "state.p2s");
+	truncated.pop_back();
+	EXPECT_FALSE(PINEServer::ValidateSaveLoadSyncRequest(truncated, false, out, err));
+}
+
+TEST(ProbePINE, DisconnectCleanupCancellationAndSpeedRestore)
+{
+	// Completed cleanup returns true immediately.
+	std::atomic_bool cleanup_ran{false};
+	const bool ok = PINEServer::RunCancellableDisconnectCleanup(
+		[&cleanup_ran](const std::shared_ptr<PINEServer::DisconnectCleanupRequest>& req) {
+			const std::lock_guard lock(req->mutex);
+			if (!req->cancelled)
+			{
+				cleanup_ran.store(true, std::memory_order_release);
+				req->done = true;
+				req->cv.notify_one();
+			}
+		},
+		std::chrono::milliseconds(2500));
+	EXPECT_TRUE(ok);
+	EXPECT_TRUE(cleanup_ran.load(std::memory_order_acquire));
+
+	// Cancelling a pending cleanup wakes immediately (no 2.5s stall) and prevents late side effects.
+	std::shared_ptr<PINEServer::DisconnectCleanupRequest> held_req;
+	std::thread cancel_thread;
+	const auto t0 = std::chrono::steady_clock::now();
+	const bool cancelled_ok = PINEServer::RunCancellableDisconnectCleanup(
+		[&held_req, &cancel_thread](const std::shared_ptr<PINEServer::DisconnectCleanupRequest>& req) {
+			held_req = req;
+			cancel_thread = std::thread([] {
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+				PINEServer::CancelPendingDisconnectCleanup();
+			});
+		},
+		std::chrono::milliseconds(2500));
+	const auto elapsed = std::chrono::steady_clock::now() - t0;
+	if (cancel_thread.joinable())
+		cancel_thread.join();
+	EXPECT_FALSE(cancelled_ok);
+	EXPECT_LT(elapsed, std::chrono::milliseconds(1000));
+	ASSERT_NE(held_req, nullptr);
+	{
+		const std::lock_guard lock(held_req->mutex);
+		EXPECT_TRUE(held_req->cancelled);
+	}
+
+	// Idempotent speed restore works even when called after cleanup cancellation.
+	const float orig_turbo = EmuConfig.EmulationSpeed.TurboScalar;
+	EmuConfig.EmulationSpeed.TurboScalar = 2.0f;
+	PINEServer::SaveSpeedOverrideIfInactive();
+	EmuConfig.EmulationSpeed.TurboScalar = 5.0f;
+	PINEServer::RestoreSpeedOverrideIfActive();
+	EXPECT_FLOAT_EQ(EmuConfig.EmulationSpeed.TurboScalar, 2.0f);
+	EmuConfig.EmulationSpeed.TurboScalar = orig_turbo;
+}
+
+TEST(ProbeSaveState, SpanLoadingBoundsAndZeroCopy)
+{
+	// Raw pointer + size span load reads exact bytes with zero intermediate copy.
+	const std::array<u8, 4> raw{{0x11u, 0x22u, 0x33u, 0x44u}};
+	memLoadingState span_reader(raw.data(), raw.size());
+	std::array<u8, 4> dst{};
+	span_reader.FreezeMem(dst.data(), static_cast<int>(dst.size()));
+	EXPECT_TRUE(span_reader.IsOkay());
+	EXPECT_EQ(span_reader.GetCurrentPos(), 4u);
+	EXPECT_EQ(dst, raw);
+
+	// Zero-size FreezeMem on an empty/null span is a safe no-op.
+	memLoadingState empty_reader(nullptr, 0u);
+	empty_reader.FreezeMem(nullptr, 0);
+	EXPECT_TRUE(empty_reader.IsOkay());
+	EXPECT_EQ(empty_reader.GetCurrentPos(), 0u);
+
+	// Null read data with positive size fails closed and zero-fills destination.
+	memLoadingState null_pos_reader(nullptr, 4u);
+	dst.fill(0xCCu);
+	null_pos_reader.FreezeMem(dst.data(), 4);
+	EXPECT_TRUE(null_pos_reader.HasError());
+	EXPECT_EQ(dst, (std::array<u8, 4>{{0u, 0u, 0u, 0u}}));
+
+	// Negative size sets error cleanly without crashing or advancing position.
+	empty_reader.FreezeMem(dst.data(), -1);
+	EXPECT_TRUE(empty_reader.HasError());
+	EXPECT_EQ(empty_reader.GetCurrentPos(), 0u);
+
+	// Over-read sets error and zero-fills destination.
+	memLoadingState short_reader(raw.data(), 2u);
+	dst.fill(0xAAu);
+	short_reader.FreezeMem(dst.data(), 4);
+	EXPECT_TRUE(short_reader.HasError());
+	EXPECT_EQ(dst, (std::array<u8, 4>{{0u, 0u, 0u, 0u}}));
+
+	// PrepBlock rejects negative size and past-end bounds cleanly.
+	memLoadingState prep_reader(raw.data(), raw.size());
+	prep_reader.PrepBlock(4);
+	EXPECT_TRUE(prep_reader.IsOkay());
+	prep_reader.PrepBlock(5);
+	EXPECT_TRUE(prep_reader.HasError());
+
+	memLoadingState neg_prep(raw.data(), raw.size());
+	neg_prep.PrepBlock(-4);
+	EXPECT_TRUE(neg_prep.HasError());
+
+	// Existing VmStateBuffer overload continues reading accurately through the read-only path.
+	const std::vector<u8> vec{0xDEu, 0xADu, 0xBEu, 0xEFu};
+	memLoadingState vec_reader(vec);
+	std::array<u8, 4> vec_dst{};
+	vec_reader.FreezeMem(vec_dst.data(), 4);
+	EXPECT_TRUE(vec_reader.IsOkay());
+	EXPECT_EQ(vec_dst, (std::array<u8, 4>{{0xDEu, 0xADu, 0xBEu, 0xEFu}}));
+
+	// Saving path remains intact and GetBlockPtr() works when IsSaving() is true.
+	SaveStateBase::VmStateBuffer save_buf;
+	memSavingState saver(save_buf);
+	saver.PrepBlock(4);
+	ASSERT_GE(save_buf.size(), 4u);
+	u8* write_ptr = saver.GetBlockPtr();
+	ASSERT_NE(write_ptr, nullptr);
+	std::memcpy(write_ptr, raw.data(), raw.size());
+	saver.CommitBlock(4);
+	EXPECT_TRUE(saver.IsOkay());
+	EXPECT_EQ(saver.GetCurrentPos(), 4u);
+	EXPECT_EQ(std::memcmp(save_buf.data(), raw.data(), raw.size()), 0);
+}
+
+TEST(ProbeSaveState, ValidateArchiveRejectsBadAndMissingFiles)
+{
+	const auto tmp_dir = std::filesystem::temp_directory_path();
+	const auto missing = tmp_dir / "pcsx2probe_missing_state_test.p2s";
+	std::error_code ec;
+	std::filesystem::remove(missing, ec);
+
+	Error err;
+	EXPECT_FALSE(SaveState_ValidateArchive(missing.string(), &err));
+	EXPECT_TRUE(err.IsValid());
+
+	const auto corrupt = tmp_dir / "pcsx2probe_corrupt_state_test.p2s";
+	{
+		std::ofstream ofs(corrupt, std::ios::binary | std::ios::trunc);
+		ofs.write("not a zip archive", 17);
+	}
+	err.Clear();
+	EXPECT_FALSE(SaveState_ValidateArchive(corrupt.string(), &err));
+	EXPECT_TRUE(err.IsValid());
+	std::filesystem::remove(corrupt, ec);
 }

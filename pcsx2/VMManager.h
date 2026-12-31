@@ -162,6 +162,9 @@ namespace VMManager
 	/// Returns the path to save state for the specified disc/elf.
 	std::string GetSaveStateFileName(const char* filename, s32 slot, bool backup = false);
 
+	/// Returns the save state filename for the currently active game/disc.
+	std::string GetCurrentSaveStateFileName(s32 slot, bool backup = false);
+
 	/// Returns true if there is a save state in the specified slot.
 	bool HasSaveStateInSlot(const char* game_serial, u32 game_crc, s32 slot);
 

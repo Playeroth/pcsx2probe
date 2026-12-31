@@ -96,22 +96,40 @@ SaveStateBase::SaveStateBase(VmStateBuffer& memblock)
 {
 }
 
+SaveStateBase::SaveStateBase(const u8* data, size_t size)
+	: m_memory(s_empty_ro_buffer)
+	, m_ro_data(data)
+	, m_ro_size(size)
+	, m_is_ro_span(true)
+	, m_version(g_SaveVersion)
+{
+}
+
 void SaveStateBase::PrepBlock(int size)
 {
 	if (m_error)
 		return;
 
-	const int end = m_idx + size;
+	if (size < 0 || m_idx < 0)
+	{
+		m_error = true;
+		return;
+	}
+
+	const size_t start = static_cast<size_t>(m_idx);
+	const size_t block_size = static_cast<size_t>(size);
 	if (IsSaving())
 	{
-		if (static_cast<u32>(end) >= m_memory.size())
-			m_memory.resize(static_cast<u32>(end));
+		const size_t end = start + block_size;
+		if (end >= m_memory.size())
+			m_memory.resize(end);
 	}
 	else
 	{
-		if (m_memory.size() < static_cast<u32>(end))
+		const size_t read_size = GetReadSize();
+		if (start > read_size || block_size > read_size - start)
 		{
-			Console.Error("(SaveStateBase) Buffer overflow in PrepBlock(), expected %d got %zu", end, m_memory.size());
+			Console.Error("(SaveStateBase) Buffer overflow in PrepBlock(), offset %zu size %zu got %zu", start, block_size, read_size);
 			m_error = true;
 		}
 	}
@@ -243,9 +261,19 @@ bool SaveStateBase::FreezeInternals(Error* error)
 		std::optional<StateWrapper::VectorMemoryStream> save_stream;
 		std::optional<StateWrapper::ReadOnlyMemoryStream> load_stream;
 		if (IsSaving())
+		{
 			save_stream.emplace();
+		}
 		else
-			load_stream.emplace(&m_memory[m_idx], static_cast<int>(m_memory.size()) - m_idx);
+		{
+			const size_t read_size = GetReadSize();
+			if (m_idx < 0 || static_cast<size_t>(m_idx) > read_size)
+				return false;
+			const size_t remaining = read_size - static_cast<size_t>(m_idx);
+			if (remaining > static_cast<size_t>(std::numeric_limits<int>::max()))
+				return false;
+			load_stream.emplace(GetReadData() + m_idx, static_cast<int>(remaining));
+		}
 
 		StateWrapper sw(IsSaving() ? static_cast<StateWrapper::IStream*>(&save_stream.value()) :
 									 static_cast<StateWrapper::IStream*>(&load_stream.value()),
@@ -265,11 +293,13 @@ bool SaveStateBase::FreezeInternals(Error* error)
 		}
 		else
 		{
-			const int new_idx = m_idx + static_cast<int>(load_stream->GetPosition());
-			if (static_cast<size_t>(new_idx) >= m_memory.size())
+			const size_t pos = static_cast<size_t>(load_stream->GetPosition());
+			const size_t cur = static_cast<size_t>(m_idx);
+			const size_t read_size = GetReadSize();
+			if (pos >= read_size - cur)
 				return false;
 
-			m_idx = new_idx;
+			m_idx = static_cast<int>(cur + pos);
 		}
 	}
 
@@ -315,25 +345,44 @@ void memSavingState::FreezeMem(void* data, int size)
 //  memLoadingState  (implementations)
 // --------------------------------------------------------------------------------------
 memLoadingState::memLoadingState(const VmStateBuffer& load_from)
-	: SaveStateBase(const_cast<VmStateBuffer&>(load_from))
+	: SaveStateBase(load_from.data(), load_from.size())
+{
+}
+
+memLoadingState::memLoadingState(const u8* data, size_t size)
+	: SaveStateBase(data, size)
 {
 }
 
 // Loading of state data from a memory buffer...
 void memLoadingState::FreezeMem( void* data, int size )
 {
-	if (static_cast<u32>(m_idx + size) > m_memory.size())
+	if (size == 0)
+		return;
+	if (size < 0)
+	{
+		m_error = true;
+		return;
+	}
+
+	const size_t read_size = GetReadSize();
+	const u8* const read_data = GetReadData();
+	const size_t u_size = static_cast<size_t>(size);
+	const size_t u_idx = (m_idx >= 0) ? static_cast<size_t>(m_idx) : 0u;
+	if (!read_data || m_idx < 0 || u_idx > read_size || u_size > read_size - u_idx ||
+		m_idx > std::numeric_limits<int>::max() - size)
 		m_error = true;
 
 	if (m_error)
 	{
-		std::memset(data, 0, size);
+		if (data)
+			std::memset(data, 0, u_size);
 		return;
 	}
 
-	const u8* const src = &m_memory[m_idx];
+	const u8* const src = read_data + u_idx;
 	m_idx += size;
-	std::memcpy(data, src, size);
+	std::memcpy(data, src, u_size);
 }
 
 static const char* EntryFilename_StateVersion = "PCSX2 Savestate Version.id";
@@ -1217,7 +1266,8 @@ static bool LoadInternalStructuresState(zip_t* zf, s64 index, Error* error)
 	return true;
 }
 
-bool SaveState_UnzipFromDisk(const std::string& filename, Error* error)
+static auto OpenAndValidateStateZip(const std::string& filename, s64& out_internal_index,
+	s64 (&out_entry_indices)[std::size(SavestateEntries)], Error* error)
 {
 	zip_error_t ze = {};
 	auto zf = zip_open_managed(filename.c_str(), ZIP_RDONLY, &ze);
@@ -1229,24 +1279,26 @@ bool SaveState_UnzipFromDisk(const std::string& filename, Error* error)
 		else
 			Error::SetString(error, fmt::format("Savestate zip error: {}", zip_error_strerror(&ze)));
 
-		return false;
+		return zf;
 	}
 
 	// look for version and screenshot information in the zip stream:
 	if (!CheckVersion(filename, zf.get(), error))
-		return false;
+	{
+		zf.reset();
+		return zf;
+	}
 
 	// check that all parts are included
-	const s64 internal_index = CheckFileExistsInState(zf.get(), EntryFilename_InternalStructures, true);
-	s64 entryIndices[std::size(SavestateEntries)];
+	out_internal_index = CheckFileExistsInState(zf.get(), EntryFilename_InternalStructures, true);
 
 	// Log any parts and pieces that are missing, and then generate an exception.
-	bool allPresent = (internal_index >= 0);
+	bool allPresent = (out_internal_index >= 0);
 	for (u32 i = 0; i < std::size(SavestateEntries); i++)
 	{
 		const bool required = SavestateEntries[i]->IsRequired();
-		entryIndices[i] = CheckFileExistsInState(zf.get(), SavestateEntries[i]->GetFilename(), required);
-		if (entryIndices[i] < 0 && required)
+		out_entry_indices[i] = CheckFileExistsInState(zf.get(), SavestateEntries[i]->GetFilename(), required);
+		if (out_entry_indices[i] < 0 && required)
 		{
 			allPresent = false;
 			break;
@@ -1255,8 +1307,28 @@ bool SaveState_UnzipFromDisk(const std::string& filename, Error* error)
 	if (!allPresent)
 	{
 		Error::SetString(error, "Some required components were not found or are incomplete.");
-		return false;
+		zf.reset();
+		return zf;
 	}
+
+	return zf;
+}
+
+bool SaveState_ValidateArchive(const std::string& filename, Error* error)
+{
+	s64 internal_index = -1;
+	s64 entryIndices[std::size(SavestateEntries)] = {};
+	auto zf = OpenAndValidateStateZip(filename, internal_index, entryIndices, error);
+	return zf != nullptr;
+}
+
+bool SaveState_UnzipFromDisk(const std::string& filename, Error* error)
+{
+	s64 internal_index = -1;
+	s64 entryIndices[std::size(SavestateEntries)] = {};
+	auto zf = OpenAndValidateStateZip(filename, internal_index, entryIndices, error);
+	if (!zf)
+		return false;
 
 	PreLoadPrep();
 
@@ -1323,14 +1395,13 @@ bool SaveState_LoadFromBuffer(const ArchiveEntryList& src, Error* error)
 	{
 		const size_t start = internal_entry->GetDataIndex();
 		const size_t sz = internal_entry->GetDataSize();
-		if (start + sz > buf.size())
+		if (start > buf.size() || sz > buf.size() - start)
 		{
 			Error::SetString(error, "Corrupt internal structures bounds in memory snapshot.");
 			VMManager::Reset();
 			return false;
 		}
-		std::vector<u8> slice(buf.begin() + static_cast<ptrdiff_t>(start), buf.begin() + static_cast<ptrdiff_t>(start + sz));
-		memLoadingState state(slice);
+		memLoadingState state(sz > 0 ? buf.data() + start : nullptr, sz);
 		if (!state.FreezeBios() || !state.FreezeInternals(error))
 		{
 			if (error && !error->IsValid())
@@ -1350,7 +1421,8 @@ bool SaveState_LoadFromBuffer(const ArchiveEntryList& src, Error* error)
 		}
 		const size_t start = entry->GetDataIndex();
 		const size_t sz = entry->GetDataSize();
-		if (start + sz > buf.size() || !SavestateEntries[i]->FreezeInMem(buf.data() + start, sz))
+		// MemorySavestateEntry::FreezeInMem rejects null pointers even when sz == 0.
+		if (start > buf.size() || sz > buf.size() - start || !SavestateEntries[i]->FreezeInMem(buf.data() + start, sz))
 		{
 			Error::SetString(error, fmt::format("Save state corruption in {}.", SavestateEntries[i]->GetFilename()));
 			VMManager::Reset();
