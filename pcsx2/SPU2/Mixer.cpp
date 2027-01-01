@@ -79,7 +79,6 @@ void SPU2::SetProbeTap(ProbeTap tap)
 		s_probe_settings.tap = tap;
 		s_probe_last_tap = tap;
 		++s_probe_epoch;
-		++s_probe_reset_count;
 		s_probe_mix_trace = (tap == ProbeTap::MixTrace);
 		s_probe_read = 0;
 		s_probe_size = 0;
@@ -104,8 +103,7 @@ void SPU2::SetProbeTap(ProbeTap tap)
 
 void SPU2::ResetProbe()
 {
-	const bool interrupted = (s_probe_settings.tap != ProbeTap::Off) || s_probe_counting_loss ||
-		(s_probe_size > 0) || (s_probe_event_count > 0);
+	const bool interrupted = (s_probe_settings.tap != ProbeTap::Off) || s_probe_counting_loss || (s_probe_size > 0);
 	++s_probe_epoch;
 	++s_probe_reset_count;
 	s_probe_mix_trace = false;
@@ -126,12 +124,14 @@ void SPU2::ResetProbe()
 
 void SPU2::RecordProbeKeyEvent(u32 core, u32 voice, bool key_on)
 {
-	if (s_probe_settings.tap == ProbeTap::Off)
+	if (s_probe_counting_loss)
 	{
-		if (s_probe_counting_loss)
-			++s_probe_event_loss;
+		++s_probe_event_loss;
 		return;
 	}
+	if (s_probe_settings.tap == ProbeTap::Off &&
+		(s_probe_stop_reason == ProbeStopReason::Overflow || s_probe_stop_reason == ProbeStopReason::TickDiscontinuity))
+		return;
 	if (s_probe_event_count == s_probe_events.size())
 	{
 		++s_probe_event_loss;

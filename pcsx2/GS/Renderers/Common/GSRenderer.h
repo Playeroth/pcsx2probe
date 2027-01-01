@@ -42,7 +42,7 @@ public:
 
 	virtual void UpdateRenderFixes();
 
-	virtual void VSync(u32 field, bool registers_written, bool idle_frame);
+	virtual void VSync(u32 field, bool registers_written, bool idle_frame, u32 vsync_frame = 0);
 	virtual bool CanUpscale() { return false; }
 	virtual float GetUpscaleMultiplier() { return 1.0f; }
 	virtual float GetTextureScaleFactor() { return 1.0f; }
@@ -54,7 +54,7 @@ public:
 	bool IsIdleFrame() const;
 
 	bool SaveSnapshotToMemory(u32 window_width, u32 window_height, bool apply_aspect, bool crop_borders,
-		u32* width, u32* height, std::vector<u32>* pixels);
+		u32* width, u32* height, std::vector<u32>* pixels, u32 border_color = 0, bool* out_no_frame = nullptr);
 
 	void QueueSnapshot(const std::string& path, const u32 gsdump_frames);
 	void StopGSDump();

@@ -215,6 +215,15 @@ namespace VMManager
 	/// Runs the virtual machine for the specified number of video frames, and then automatically pauses.
 	void FrameAdvance(u32 num_frames = 1);
 
+	/// Starts a probe-owned frame advance run. Must be called on the CPU thread while paused.
+	void StartProbeFrameAdvance(u32 num_frames, u64 run_id);
+
+	/// Cancels an active frame advance counter (optionally scoped to expected_run_id when nonzero).
+	void CancelFrameAdvance(u64 expected_run_id = 0);
+
+	/// Pauses the VM for a cancelled probe frame advance without triggering external-pause interruption.
+	void PauseForProbeFrameAdvanceCancel();
+
 	/// Changes the disc in the virtual CD/DVD drive. Passing an empty will remove any current disc.
 	/// Returns false if the new disc can't be opened.
 	bool ChangeDisc(CDVD_SourceType source, std::string path);
@@ -342,6 +351,7 @@ namespace VMManager
 		void ELFLoadingOnCPUThread(std::string elf_path);
 		void EntryPointCompilingOnCPUThread();
 		void VSyncOnCPUThread();
+		void CheckFrameAdvanceAfterVSync();
 		void PollInputOnCPUThread();
 	} // namespace Internal
 } // namespace VMManager

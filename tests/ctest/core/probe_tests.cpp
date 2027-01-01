@@ -4,6 +4,8 @@
 #include "Config.h"
 #include "DebugTools/Breakpoints.h"
 #include "GS/GSProbeTap.h"
+#include "GS/GSState.h"
+#include "GS/Renderers/Common/GSVertex.h"
 #include "IopMem.h"
 #include "Memory.h"
 #include "PINE.h"
@@ -18,6 +20,16 @@
 #include "VU.h"
 #include "common/Error.h"
 #include "common/MemorySettingsInterface.h"
+#include "common/ZipHelpers.h"
+
+#ifdef _WIN32
+#include "common/RedtapeWindows.h"
+#include <WinSock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -31,6 +43,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <zip.h>
 
 namespace
 {
@@ -579,6 +592,132 @@ TEST(ProbeGS, SharedSnapshotNoDeepCopyAndDiscontinuity)
 	GSProbeTap::SetConfig(false, 0x7F, 0, 1024);
 }
 
+TEST(ProbeGS, DisabledVsEnabledEmptyFrameAndVsyncPacketId)
+{
+	struct TestGSState final : GSState
+	{
+		void Draw() override {}
+	};
+
+	auto state = std::make_unique<TestGSState>();
+	GIFRegPRIM prim = {};
+	prim.PRIM = GS_POINTLIST;
+	state->PRIM = &prim;
+	state->m_context = &state->m_env.CTXT[0];
+	GSPrivRegSet regs = {};
+	state->m_regs = &regs;
+
+	GSVertex v = {};
+	v.XYZ.X = 160;
+	v.XYZ.Y = 320;
+	v.XYZ.Z = 42;
+	v.RGBAQ.R = 0x11;
+	v.RGBAQ.G = 0x22;
+	v.RGBAQ.B = 0x33;
+	v.RGBAQ.A = 0x80;
+	const u16 idx = 0;
+
+	GSProbeTap::SetConfig(false, 0x7F, 0, 1024);
+	EXPECT_FALSE(GSProbeTap::IsEnabled());
+	EXPECT_FALSE(GSProbeTap::IsRingEnabled());
+
+	// Enabling ring enables both primary tap and ring.
+	GSProbeTap::SetRingConfig(true, 4, false, &TestRingRamCallback);
+	EXPECT_TRUE(GSProbeTap::IsEnabled());
+	EXPECT_TRUE(GSProbeTap::IsRingEnabled());
+
+	// Disabling primary tap (0x93 false) must also disable ring and clear queued frames/drops.
+	GSProbeTap::OnVSync(nullptr, 90u, false); // resync gen
+	GSProbeTap::OnVSync(nullptr, 91u, false);
+	ASSERT_NE(GSProbeTap::ReadLatestFrame(), nullptr);
+	GSProbeTap::SetConfig(false, 0x7F, 0, 1024);
+	EXPECT_FALSE(GSProbeTap::IsEnabled());
+	EXPECT_FALSE(GSProbeTap::IsRingEnabled());
+	EXPECT_EQ(GSProbeTap::ReadLatestFrame(), nullptr);
+	const GSProbeTap::RingPopResult after_disable = GSProbeTap::PopRingFrame();
+	EXPECT_FALSE(after_disable.has_frame);
+	EXPECT_EQ(after_disable.buffered_remaining, 0u);
+	EXPECT_EQ(after_disable.ring_dropped_frames, 0u);
+
+	// OnStateDiscontinuity preserves enabled state while clearing committed and ring frames.
+	GSProbeTap::SetRingConfig(true, 4, false, &TestRingRamCallback);
+	GSProbeTap::OnVSync(nullptr, 95u, false); // resync gen
+	GSProbeTap::OnVSync(nullptr, 96u, false);
+	ASSERT_NE(GSProbeTap::ReadLatestFrame(), nullptr);
+	const u32 non_empty_before = GSProbeTap::GetLatestNonEmptyFrameSeq();
+	PINEServer::NotifyProbeWatchDiscontinuity();
+	EXPECT_TRUE(GSProbeTap::IsEnabled());
+	EXPECT_TRUE(GSProbeTap::IsRingEnabled());
+	EXPECT_EQ(GSProbeTap::ReadLatestFrame(), nullptr);
+	EXPECT_FALSE(GSProbeTap::PopRingFrame().has_frame);
+
+	// Gen-change ordering (a): OnVSync BEFORE RecordFlush skips even when skip_empty == false.
+	GSProbeTap::OnVSync(nullptr, 200u, false);
+	EXPECT_FALSE(GSProbeTap::PopRingFrame().has_frame);
+	EXPECT_EQ(GSProbeTap::ReadLatestFrame(), nullptr);
+
+	// Per-packet gs_vsync_count preserved verbatim in FIFO order; empty frames with skip_empty == false
+	// advance frame_seq without advancing GetLatestNonEmptyFrameSeq().
+	g_test_ram_cycle = 100ULL;
+	g_test_ram_blob = {1u};
+	GSProbeTap::OnVSync(nullptr, 100u, false);
+	g_test_ram_cycle = 101ULL;
+	g_test_ram_blob = {2u};
+	GSProbeTap::OnVSync(nullptr, 101u, false);
+	const GSProbeTap::RingPopResult p100 = GSProbeTap::PopRingFrame();
+	const GSProbeTap::RingPopResult p101 = GSProbeTap::PopRingFrame();
+	ASSERT_TRUE(p100.has_frame);
+	ASSERT_TRUE(p101.has_frame);
+	EXPECT_EQ(p100.frame->gs_vsync_count, 100u);
+	EXPECT_EQ(p101.frame->gs_vsync_count, 101u);
+	EXPECT_EQ(p101.frame->frame_seq, p100.frame->frame_seq + 1u);
+	EXPECT_EQ(GSProbeTap::GetLatestNonEmptyFrameSeq(), non_empty_before);
+
+	// Gen-change ordering (b): RecordFlush BEFORE OnVSync resyncs s_mtgs_gen so the very first
+	// OnVSync commits normally and advances GetLatestNonEmptyFrameSeq().
+	PINEServer::NotifyProbeWatchDiscontinuity();
+	GSProbeTap::RecordFlush(*state, &v, &idx, 1u);
+	GSProbeTap::OnVSync(nullptr, 201u, false);
+	const GSProbeTap::RingPopResult first_after_flush = GSProbeTap::PopRingFrame();
+	ASSERT_TRUE(first_after_flush.has_frame);
+	EXPECT_EQ(first_after_flush.frame->gs_vsync_count, 201u);
+	EXPECT_EQ(first_after_flush.frame->total_prims, 1u);
+	EXPECT_EQ(GSProbeTap::GetLatestNonEmptyFrameSeq(), first_after_flush.frame->frame_seq);
+	const u32 non_empty_seq = first_after_flush.frame->frame_seq;
+
+	// Idle frame with total_prims > 0 must NOT advance GetLatestNonEmptyFrameSeq().
+	GSProbeTap::RecordFlush(*state, &v, &idx, 1u);
+	GSProbeTap::OnVSync(nullptr, 202u, true);
+	const GSProbeTap::RingPopResult idle_non_zero = GSProbeTap::PopRingFrame();
+	ASSERT_TRUE(idle_non_zero.has_frame);
+	EXPECT_EQ(GSProbeTap::GetLatestNonEmptyFrameSeq(), non_empty_seq);
+
+	// Ring + skip_empty == true skips idle and zero-prim frames, leaving previous s_committed unchanged.
+	GSProbeTap::SetRingConfig(true, 4, true, nullptr);
+	GSProbeTap::OnVSync(nullptr, 210u, false);
+	GSProbeTap::OnVSync(nullptr, 211u, true);
+	GSProbeTap::OnVSync(nullptr, 212u, false);
+	EXPECT_FALSE(GSProbeTap::PopRingFrame().has_frame);
+	ASSERT_EQ(GSProbeTap::ReadLatestFrame().get(), idle_non_zero.frame.get());
+	EXPECT_EQ(GSProbeTap::ReadLatestFrame()->gs_vsync_count, 202u);
+	EXPECT_EQ(GSProbeTap::GetLatestNonEmptyFrameSeq(), non_empty_seq);
+
+	// Tap-only mode (!IsRingEnabled()) skips idle and zero-prim frames, leaving latest frame unchanged.
+	GSProbeTap::SetRingConfig(false, 0, false, nullptr);
+	GSProbeTap::SetConfig(true, 0x7F, 0, 64);
+	GSProbeTap::RecordFlush(*state, &v, &idx, 1u);
+	GSProbeTap::OnVSync(nullptr, 220u, false);
+	const std::shared_ptr<const GSProbeTap::FrameSnapshot> latest_non_empty = GSProbeTap::ReadLatestFrame();
+	ASSERT_NE(latest_non_empty, nullptr);
+	const u32 tap_only_seq = latest_non_empty->frame_seq;
+	GSProbeTap::OnVSync(nullptr, 221u, true);
+	GSProbeTap::OnVSync(nullptr, 222u, false);
+	ASSERT_EQ(GSProbeTap::ReadLatestFrame().get(), latest_non_empty.get());
+	EXPECT_EQ(GSProbeTap::ReadLatestFrame()->frame_seq, tap_only_seq);
+
+	GSProbeTap::SetConfig(false, 0x7F, 0, 1024);
+}
+
 TEST(ProbeEETrace, SQC2UsesVU0RegisterAndFull128BitChangeDetection)
 {
 	u8 active_tmp = 0;
@@ -925,6 +1064,107 @@ TEST(ProbeSPU2, FiveStateContinuityOverflowDiscontinuityShutdownResetRestart)
 	SPU2::ResetProbe();
 }
 
+TEST(ProbeSPU2, ResetCountOnlyOnRealResetAndKeyEventsWhileOff)
+{
+	PrepareCleanSPU2Cores();
+	SPU2::ResetProbe();
+	Cycles = 10000;
+
+	const u32 epoch0 = SPU2::GetProbeEpoch();
+	const u32 reset0 = SPU2::GetProbeResetCount();
+
+	// SetProbeTap(non-Off) bumps spu2_epoch for mix-trace fencing without bumping reset_count.
+	SPU2::SetProbeTap(SPU2::ProbeTap::Final);
+	EXPECT_EQ(SPU2::GetProbeEpoch(), epoch0 + 1u);
+	EXPECT_EQ(SPU2::GetProbeResetCount(), reset0);
+
+	// Real ResetProbe() bumps both spu2_epoch and reset_count (and reports Reset since Final was active).
+	SPU2::ResetProbe();
+	EXPECT_EQ(SPU2::GetProbeEpoch(), epoch0 + 2u);
+	EXPECT_EQ(SPU2::GetProbeResetCount(), reset0 + 1u);
+	EXPECT_EQ(SPU2::GetProbeStatus().stop_reason, SPU2::ProbeStopReason::Reset);
+
+	// Second clean ResetProbe() clears stop_reason to None so idle key events record cleanly.
+	SPU2::ResetProbe();
+	ASSERT_EQ(SPU2::GetProbeStatus().stop_reason, SPU2::ProbeStopReason::None);
+	++Cycles;
+	SPU2::RecordProbeKeyEvent(0, 0, true);
+	++Cycles;
+	SPU2::RecordProbeKeyEvent(0, 1, false);
+	EXPECT_EQ(SPU2::GetProbeStatus().voice_event_count, 2u);
+	EXPECT_EQ(SPU2::GetProbeStatus().lost_voice_events, 0u);
+	EXPECT_EQ(SPU2::GetProbeVoiceEvents().size(), 2u);
+
+	// Idle-only events must NOT turn a clean ResetProbe() into ProbeStopReason::Reset.
+	SPU2::ResetProbe();
+	EXPECT_EQ(SPU2::GetProbeStatus().stop_reason, SPU2::ProbeStopReason::None);
+	EXPECT_EQ(SPU2::GetProbeStatus().voice_event_count, 0u);
+
+	// Idle key events cap at 4096 and increment lost_voice_events thereafter.
+	for (u32 i = 0; i < 4096u; ++i)
+		SPU2::RecordProbeKeyEvent(0, i % 24u, (i & 1u) == 0u);
+	EXPECT_EQ(SPU2::GetProbeStatus().voice_event_count, 4096u);
+	EXPECT_EQ(SPU2::GetProbeStatus().lost_voice_events, 0u);
+	SPU2::RecordProbeKeyEvent(0, 0, true);
+	SPU2::RecordProbeKeyEvent(0, 1, false);
+	EXPECT_EQ(SPU2::GetProbeStatus().voice_event_count, 4096u);
+	EXPECT_EQ(SPU2::GetProbeStatus().lost_voice_events, 2u);
+
+	// Starting a new non-Off tap wipes the buffered events and lost_voice_events.
+	SPU2::SetProbeTap(SPU2::ProbeTap::Final);
+	EXPECT_EQ(SPU2::GetProbeStatus().voice_event_count, 0u);
+	EXPECT_EQ(SPU2::GetProbeStatus().lost_voice_events, 0u);
+
+	// Manual stop (not a fault) still allows idle key events to record.
+	SPU2::SetProbeTap(SPU2::ProbeTap::Off);
+	ASSERT_EQ(SPU2::GetProbeStatus().stop_reason, SPU2::ProbeStopReason::Manual);
+	SPU2::RecordProbeKeyEvent(1, 0, true);
+	EXPECT_EQ(SPU2::GetProbeStatus().voice_event_count, 1u);
+	EXPECT_EQ(SPU2::GetProbeStatus().lost_voice_events, 0u);
+
+	// Overflow + SetProbeTap(Off): stops appending AND stops incrementing lost_voice_events.
+	Cycles = 20000;
+	SPU2::SetProbeTap(SPU2::ProbeTap::Final);
+	const u32 cap = SPU2::GetProbeStatus().capacity_frames;
+	for (u32 i = 0; i < cap; ++i)
+	{
+		++Cycles;
+		SPU2::PushProbePCM(1, -1);
+	}
+	++Cycles;
+	SPU2::PushProbePCM(2, -2); // triggers Overflow (counting_loss = true)
+	SPU2::RecordProbeKeyEvent(0, 0, true);
+	ASSERT_EQ(SPU2::GetProbeStatus().stop_reason, SPU2::ProbeStopReason::Overflow);
+	ASSERT_EQ(SPU2::GetProbeStatus().lost_voice_events, 1u);
+	const u32 ev_after_overflow = SPU2::GetProbeStatus().voice_event_count;
+	SPU2::SetProbeTap(SPU2::ProbeTap::Off);
+	SPU2::RecordProbeKeyEvent(0, 1, true);
+	SPU2::RecordProbeKeyEvent(0, 2, false);
+	EXPECT_EQ(SPU2::GetProbeStatus().stop_reason, SPU2::ProbeStopReason::Overflow);
+	EXPECT_EQ(SPU2::GetProbeStatus().voice_event_count, ev_after_overflow);
+	EXPECT_EQ(SPU2::GetProbeStatus().lost_voice_events, 1u);
+
+	// TickDiscontinuity + SetProbeTap(Off): stops appending AND stops incrementing lost_voice_events.
+	Cycles = 30000;
+	SPU2::StartProbeMixTrace();
+	SPU2::ProbeMixFrame frame{};
+	++Cycles;
+	SPU2::PushProbeMixTrace(frame);
+	Cycles = 30500;
+	SPU2::PushProbeMixTrace(frame); // triggers TickDiscontinuity (counting_loss = true)
+	SPU2::RecordProbeKeyEvent(0, 3, true);
+	ASSERT_EQ(SPU2::GetProbeStatus().stop_reason, SPU2::ProbeStopReason::TickDiscontinuity);
+	ASSERT_EQ(SPU2::GetProbeStatus().lost_voice_events, 1u);
+	const u32 ev_after_disc = SPU2::GetProbeStatus().voice_event_count;
+	SPU2::SetProbeTap(SPU2::ProbeTap::Off);
+	SPU2::RecordProbeKeyEvent(0, 4, true);
+	EXPECT_EQ(SPU2::GetProbeStatus().stop_reason, SPU2::ProbeStopReason::TickDiscontinuity);
+	EXPECT_EQ(SPU2::GetProbeStatus().voice_event_count, ev_after_disc);
+	EXPECT_EQ(SPU2::GetProbeStatus().lost_voice_events, 1u);
+
+	SPU2::ResetProbe();
+}
+
 TEST(ProbePad, OverrideClearPreservesHistoryWhileDiscontinuityClearsHistory)
 {
 	MemorySettingsInterface si;
@@ -960,6 +1200,49 @@ TEST(ProbePad, OverrideClearPreservesHistoryWhileDiscontinuityClearsHistory)
 	Pad::Shutdown();
 }
 
+TEST(ProbePad, OverrideMode1RejectsNonzeroStartOrDuration)
+{
+	MemorySettingsInterface si;
+	si.SetStringValue("Pad1", "Type", "DualShock2");
+	Pad::Initialize();
+	Pad::LoadConfig(si);
+	Pad::ResetAllProbePadStateOnDiscontinuity();
+
+	Pad::ProbePadScheduleResult sched{};
+	std::string err;
+
+	// mode=1 rejects nonzero start_offset.
+	err.clear();
+	EXPECT_FALSE(Pad::SetProbePadOverride(0, 1, 0xFFFEu, 0x7Fu, 0x7Fu, 0x7Fu, 0x7Fu, 3, 0, 1u, sched, &err));
+	EXPECT_FALSE(err.empty());
+
+	// mode=1 rejects nonzero duration_polls.
+	err.clear();
+	EXPECT_FALSE(Pad::SetProbePadOverride(0, 1, 0xFFFEu, 0x7Fu, 0x7Fu, 0x7Fu, 0x7Fu, 0, 8, 2u, sched, &err));
+	EXPECT_FALSE(err.empty());
+
+	// mode=1 accepts start_offset=0 and duration_polls=0.
+	err.clear();
+	EXPECT_TRUE(Pad::SetProbePadOverride(0, 1, 0xFFFEu, 0x7Fu, 0x7Fu, 0x7Fu, 0x7Fu, 0, 0, 3u, sched, &err));
+	EXPECT_TRUE(err.empty());
+
+	// mode=0 preserves legacy behavior accepting nonzero start_offset and duration_polls.
+	err.clear();
+	EXPECT_TRUE(Pad::SetProbePadOverride(0, 0, 0xFFFFu, 0x7Fu, 0x7Fu, 0x7Fu, 0x7Fu, 4, 8, 4u, sched, &err));
+	EXPECT_TRUE(err.empty());
+
+	// Schedule setters/readers also populate out_err on failure.
+	Pad::ProbePadTickScheduleResult tick_res{};
+	err.clear();
+	EXPECT_FALSE(Pad::SetProbePadSchedule(99, 0, 0, 0, {}, tick_res, &err));
+	EXPECT_FALSE(err.empty());
+	err.clear();
+	EXPECT_FALSE(Pad::ReadProbePadScheduleStatus(99, tick_res, &err));
+	EXPECT_FALSE(err.empty());
+
+	Pad::Shutdown();
+}
+
 TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 {
 	// Frame length validation rejects underflow, oversize, and sign-bit-set u32 values.
@@ -972,7 +1255,7 @@ TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 	EXPECT_FALSE(PINEServer::ValidateFrameLength(0x80000000u));
 	EXPECT_FALSE(PINEServer::ValidateFrameLength(0xFFFFFFFFu));
 
-	// Dispatch boundaries include 0x80..0xB1 and reject out-of-range opcodes.
+	// Dispatch boundaries include 0x80..0xB3 and reject out-of-range opcodes.
 	EXPECT_FALSE(PINEServer::IsProbeOpcode(0x00u));
 	EXPECT_FALSE(PINEServer::IsProbeOpcode(0x7Fu));
 	EXPECT_TRUE(PINEServer::IsProbeOpcode(0x80u));
@@ -980,7 +1263,9 @@ TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 	EXPECT_TRUE(PINEServer::IsProbeOpcode(0xABu));
 	EXPECT_TRUE(PINEServer::IsProbeOpcode(0xACu));
 	EXPECT_TRUE(PINEServer::IsProbeOpcode(0xB1u));
-	EXPECT_FALSE(PINEServer::IsProbeOpcode(0xB2u));
+	EXPECT_TRUE(PINEServer::IsProbeOpcode(0xB2u));
+	EXPECT_TRUE(PINEServer::IsProbeOpcode(0xB3u));
+	EXPECT_FALSE(PINEServer::IsProbeOpcode(0xB4u));
 	EXPECT_FALSE(PINEServer::IsProbeOpcode(0xFFu));
 
 	// Read-only classification separates passive queries from stateful opcodes.
@@ -989,6 +1274,7 @@ TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 	EXPECT_TRUE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::ReadSPU2ProbeStatus));
 	EXPECT_TRUE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::GetLastProbeError));
 	EXPECT_TRUE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::ReadMemoryBulk));
+	EXPECT_TRUE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::GetGameInfo));
 	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::SetPCMTap));
 	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::SetProbeOverlay));
 	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::LoadRamSnapshot));
@@ -996,6 +1282,7 @@ TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::SaveStateSync));
 	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::LoadStateSync));
 	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::WriteMemoryBulk));
+	EXPECT_FALSE(PINEServer::IsReadOnlyProbeOpcode(PINEServer::ProbeOpcode::FrameAdvance));
 
 	// WriteEECode32 cache invalidation standardizes KSEG0/KSEG1 and covers delay-slot predecessor.
 	u32 start = 0;
@@ -1024,7 +1311,7 @@ TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 	EXPECT_EQ(start, 0x00010004u);
 	EXPECT_EQ(dwords, 2u);
 
-	// Capability wire payload advertises 0xB1 and Phase 1 feature flags.
+	// Capability wire payload advertises 0xB3 and Phase 2A feature flags.
 	const u64 sess_epoch = PINEServer::BumpSessionEpoch();
 	std::vector<u8> caps_payload;
 	PINEServer::BuildProbeCapabilitiesPayload(caps_payload);
@@ -1043,13 +1330,15 @@ TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 	std::memcpy(&wire_epoch, caps_payload.data() + 24, 8);
 	EXPECT_EQ(proto_ver, 1u);
 	EXPECT_EQ(min_op, 0x80u);
-	EXPECT_EQ(max_op, 0xB1u);
-	EXPECT_EQ(op_mask, (1ULL << (0xB1u - 0x80u + 1u)) - 1ULL);
+	EXPECT_EQ(max_op, 0xB3u);
+	EXPECT_EQ(op_mask, (1ULL << (0xB3u - 0x80u + 1u)) - 1ULL);
 	EXPECT_NE(feat_flags & PINEServer::CAP_SPU2_PROBE_STATUS, 0ULL);
 	EXPECT_NE(feat_flags & PINEServer::CAP_LAST_ERROR, 0ULL);
 	EXPECT_NE(feat_flags & PINEServer::CAP_SPEED_CONTROL, 0ULL);
 	EXPECT_NE(feat_flags & PINEServer::CAP_SYNC_SAVESTATE, 0ULL);
 	EXPECT_NE(feat_flags & PINEServer::CAP_BULK_MEMORY, 0ULL);
+	EXPECT_NE(feat_flags & PINEServer::CAP_FRAME_ADVANCE, 0ULL);
+	EXPECT_NE(feat_flags & PINEServer::CAP_GAME_INFO, 0ULL);
 	EXPECT_EQ(wire_epoch, sess_epoch);
 
 	// SPU2 probe status wire payload matches exact 68-byte <H4BH2Q11I layout.
@@ -1104,7 +1393,7 @@ TEST(ProbePINE, CapabilitiesDispatchFramingWireAndClearRange)
 
 TEST(ProbePINE, ReadOnlyClassificationAndCommandPeek)
 {
-	const std::array<u8, 12> always_ro_ops{{0x80u, 0x82u, 0x87u, 0x92u, 0x94u, 0x95u, 0x99u, 0x9Au, 0x9Eu, 0xABu, 0xACu, 0xB0u}};
+	const std::array<u8, 13> always_ro_ops{{0x80u, 0x82u, 0x87u, 0x92u, 0x94u, 0x95u, 0x99u, 0x9Au, 0x9Eu, 0xABu, 0xACu, 0xB0u, 0xB3u}};
 	for (const u8 op : always_ro_ops)
 	{
 		const std::array<u8, 1> cmd{{op}};
@@ -1128,8 +1417,71 @@ TEST(ProbePINE, ReadOnlyClassificationAndCommandPeek)
 
 	// Mutating opcodes and empty spans return false.
 	EXPECT_FALSE(PINEServer::IsReadOnlyProbeCommand({}));
-	for (const u8 op : {u8(0x81u), u8(0x90u), u8(0x98u), u8(0xA8u), u8(0xA9u), u8(0xADu), u8(0xAEu), u8(0xAFu), u8(0xB1u)})
+	for (const u8 op : {u8(0x81u), u8(0x90u), u8(0x98u), u8(0xA8u), u8(0xA9u), u8(0xADu), u8(0xAEu), u8(0xAFu), u8(0xB1u), u8(0xB2u)})
 		EXPECT_FALSE(PINEServer::IsReadOnlyProbeCommand(std::array<u8, 1>{{op}}));
+}
+
+TEST(ProbePINE, ReadGSPrimDisabledVsEmptyHeader)
+{
+	GSProbeTap::SetConfig(false, 0x7F, 0, 1024);
+	std::vector<u8> reply;
+	PINEServer::ProbeErrorCode err = PINEServer::ProbeErrorCode::None;
+	std::string msg;
+
+	// Disabled 0x94 and 0xA7 must return UnsupportedInMode with a descriptive message.
+	EXPECT_FALSE(PINEServer::BuildGSPrimFrameReply(reply, err, msg));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::UnsupportedInMode);
+	EXPECT_FALSE(msg.empty());
+
+	reply.clear();
+	err = PINEServer::ProbeErrorCode::None;
+	msg.clear();
+	EXPECT_FALSE(PINEServer::BuildGSPrimRingFrameReply(reply, err, msg));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::UnsupportedInMode);
+	EXPECT_FALSE(msg.empty());
+
+	// Primary tap enabled (ring still disabled): 0x94 returns OK empty v2 header; 0xA7 returns UnsupportedInMode.
+	GSProbeTap::SetConfig(true, 0x7F, 0, 64);
+	reply.assign(5, 0);
+	err = PINEServer::ProbeErrorCode::None;
+	msg.clear();
+	ASSERT_TRUE(PINEServer::BuildGSPrimFrameReply(reply, err, msg));
+	ASSERT_EQ(reply.size(), 5u + 34u);
+	u16 ver = 0;
+	u32 frame_seq = 99u;
+	u32 total_prims = 99u;
+	std::memcpy(&ver, reply.data() + 5, 2);
+	std::memcpy(&frame_seq, reply.data() + 7, 4);
+	std::memcpy(&total_prims, reply.data() + 23, 4);
+	EXPECT_EQ(ver, 2u);
+	EXPECT_EQ(frame_seq, 0u);
+	EXPECT_EQ(total_prims, 0u);
+
+	reply.assign(5, 0);
+	err = PINEServer::ProbeErrorCode::None;
+	msg.clear();
+	EXPECT_FALSE(PINEServer::BuildGSPrimRingFrameReply(reply, err, msg));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::UnsupportedInMode);
+
+	// Ring enabled with no queued frames: both 0x94 and 0xA7 return OK empty v2 headers.
+	GSProbeTap::SetRingConfig(true, 4, false, nullptr);
+	reply.assign(5, 0);
+	ASSERT_TRUE(PINEServer::BuildGSPrimRingFrameReply(reply, err, msg));
+	ASSERT_EQ(reply.size(), 5u + 52u);
+	std::memcpy(&ver, reply.data() + 5, 2);
+	std::memcpy(&frame_seq, reply.data() + 7, 4);
+	std::memcpy(&total_prims, reply.data() + 23, 4);
+	u32 buffered_remaining = 99u;
+	u32 dropped_frames = 99u;
+	std::memcpy(&buffered_remaining, reply.data() + 39, 4);
+	std::memcpy(&dropped_frames, reply.data() + 43, 4);
+	EXPECT_EQ(ver, 2u);
+	EXPECT_EQ(frame_seq, 0u);
+	EXPECT_EQ(total_prims, 0u);
+	EXPECT_EQ(buffered_remaining, 0u);
+	EXPECT_EQ(dropped_frames, 0u);
+
+	GSProbeTap::SetConfig(false, 0x7F, 0, 1024);
 }
 
 TEST(ProbePINE, LastErrorSlotUtf8AndClear)
@@ -1568,4 +1920,380 @@ TEST(ProbeSaveState, ValidateArchiveRejectsBadAndMissingFiles)
 	EXPECT_FALSE(SaveState_ValidateArchive(corrupt.string(), &err));
 	EXPECT_TRUE(err.IsValid());
 	std::filesystem::remove(corrupt, ec);
+
+	auto write_test_zip = [](const std::filesystem::path& path, const std::vector<std::pair<const char*, std::vector<u8>>>& entries) {
+		int ze = 0;
+		zip_t* zf = zip_open(path.string().c_str(), ZIP_CREATE | ZIP_TRUNCATE, &ze);
+		ASSERT_NE(zf, nullptr);
+		for (const auto& [name, data] : entries)
+		{
+			zip_source_t* zs = zip_source_buffer(zf, data.data(), data.size(), 0);
+			ASSERT_NE(zs, nullptr);
+			if (zip_file_add(zf, name, zs, ZIP_FL_ENC_UTF_8) < 0)
+			{
+				zip_source_free(zs);
+				zip_discard(zf);
+				FAIL() << "zip_file_add failed for " << name;
+			}
+		}
+		ASSERT_EQ(zip_close(zf), 0);
+	};
+
+	auto make_version_blob = [](u32 version) {
+		std::vector<u8> blob(sizeof(u32) + 32u, 0u);
+		std::memcpy(blob.data(), &version, sizeof(u32));
+		const char* label = "test";
+		std::memcpy(blob.data() + sizeof(u32), label, 4);
+		return blob;
+	};
+
+	// Valid state version entry, missing PCSX2 Internal Structures.dat.
+	const auto missing_internals = tmp_dir / "pcsx2probe_missing_internals_test.p2s";
+	write_test_zip(missing_internals, {
+		{"PCSX2 Savestate Version.id", make_version_blob(g_SaveVersion)},
+	});
+	err.Clear();
+	EXPECT_FALSE(SaveState_ValidateArchive(missing_internals.string(), &err));
+	EXPECT_TRUE(err.IsValid());
+	std::filesystem::remove(missing_internals, ec);
+
+	// Wrong major state version with Internal Structures entry present.
+	const auto bad_version = tmp_dir / "pcsx2probe_bad_version_test.p2s";
+	write_test_zip(bad_version, {
+		{"PCSX2 Savestate Version.id", make_version_blob(g_SaveVersion + 0x10000u)},
+		{"PCSX2 Internal Structures.dat", {0u, 1u, 2u, 3u}},
+	});
+	err.Clear();
+	EXPECT_FALSE(SaveState_ValidateArchive(bad_version.string(), &err));
+	EXPECT_TRUE(err.IsValid());
+	std::filesystem::remove(bad_version, ec);
+}
+
+TEST(ProbePINE, FrameAdvanceValidationAndCancel)
+{
+	using PINEServer::FrameAdvanceAction;
+	PINEServer::FrameAdvanceParams params{};
+	PINEServer::ProbeErrorCode err = PINEServer::ProbeErrorCode::None;
+	std::string msg;
+
+	// Request bounds validation: wrong length, 0, 601, unknown flags, nonzero reserved.
+	EXPECT_FALSE(PINEServer::ValidateFrameAdvanceRequest(std::array<u8, 3>{{1, 0, 0}}, params, err, msg));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateFrameAdvanceRequest(std::array<u8, 4>{{0, 0, 0, 0}}, params, err, msg));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateFrameAdvanceRequest(std::array<u8, 4>{{0x59, 0x02, 0, 0}}, params, err, msg)); // 601
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateFrameAdvanceRequest(std::array<u8, 4>{{1, 0, 0x02, 0}}, params, err, msg));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+	EXPECT_FALSE(PINEServer::ValidateFrameAdvanceRequest(std::array<u8, 4>{{1, 0, 0, 1}}, params, err, msg));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InvalidArg);
+
+	ASSERT_TRUE(PINEServer::ValidateFrameAdvanceRequest(std::array<u8, 4>{{1, 0, 0, 0}}, params, err, msg));
+	EXPECT_EQ(params.num_frames, 1u);
+	EXPECT_EQ(params.flags, 0u);
+	ASSERT_TRUE(PINEServer::ValidateFrameAdvanceRequest(std::array<u8, 4>{{0x58, 0x02, 1, 0}}, params, err, msg)); // 600
+	EXPECT_EQ(params.num_frames, 600u);
+	EXPECT_EQ(params.flags, 1u);
+
+	// StepFrameAdvanceState: standard flags=0 num_frames=2 sequence.
+	u32 rem = 2;
+	u16 seen = 0;
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(false, 10, 10, 5, 5, false, rem, seen), FrameAdvanceAction::Continue);
+	EXPECT_EQ(rem, 1u);
+	EXPECT_EQ(seen, 1u);
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(true, 10, 10, 5, 5, false, rem, seen), FrameAdvanceAction::Continue);
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(false, 10, 10, 5, 5, false, rem, seen), FrameAdvanceAction::DeferToAfterVSync);
+	EXPECT_EQ(rem, 0u);
+	EXPECT_EQ(seen, 2u);
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(true, 10, 10, 5, 5, false, rem, seen), FrameAdvanceAction::PauseCompleted);
+
+	// Epoch jump aborts immediately in both pre-vsync and post-vsync phases.
+	rem = 3;
+	seen = 0;
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(false, 11, 10, 5, 5, false, rem, seen), FrameAdvanceAction::AbortEpochJump);
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(true, 11, 10, 5, 5, true, rem, seen), FrameAdvanceAction::AbortEpochJump);
+
+	// stop_on_non_empty_draw takes precedence over remaining_frames == 0.
+	rem = 1;
+	seen = 0;
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(false, 10, 10, 5, 5, true, rem, seen), FrameAdvanceAction::DeferToAfterVSync);
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(true, 10, 10, 6, 5, true, rem, seen), FrameAdvanceAction::PauseNonEmptyDraw);
+
+	// AdvancedFrameDisplay mid-vblank sequence: VSyncEnd arrives BEFORE VSyncStart.
+	rem = 5;
+	seen = 0;
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(true, 10, 10, 8, 7, true, rem, seen), FrameAdvanceAction::PauseNonEmptyDraw);
+	EXPECT_EQ(seen, 0u);
+
+	rem = 1;
+	seen = 0;
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(true, 10, 10, 7, 7, false, rem, seen), FrameAdvanceAction::Continue);
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(false, 10, 10, 7, 7, false, rem, seen), FrameAdvanceAction::DeferToAfterVSync);
+	EXPECT_EQ(seen, 1u);
+	EXPECT_EQ(PINEServer::StepFrameAdvanceState(true, 10, 10, 7, 7, false, rem, seen), FrameAdvanceAction::PauseCompleted);
+
+	// Stale cancel callback fencing.
+	EXPECT_TRUE(PINEServer::ShouldRunFrameAdvanceCancelCallback(42u, 42u, false));
+	EXPECT_FALSE(PINEServer::ShouldRunFrameAdvanceCancelCallback(42u, 43u, false));
+	EXPECT_FALSE(PINEServer::ShouldRunFrameAdvanceCancelCallback(42u, 42u, true));
+
+	// Waiter interruption (manual pause / host hotkey) bumps vm_control_gen and wakes waiter.
+	auto waiter = std::make_shared<PINEServer::FrameAdvanceWaiter>();
+	waiter->run_id = 77u;
+	waiter->start_epoch = 10u;
+	waiter->start_non_empty_seq = 5u;
+	waiter->remaining_frames = 5u;
+	waiter->stop_on_non_empty_draw = false;
+	const u64 gen_before = PINEServer::GetVmControlGen();
+	PINEServer::SetActiveFrameAdvanceWaiter(waiter);
+	EXPECT_TRUE(PINEServer::IsFrameAdvanceWaitActive());
+	// Activating a waiter bumps vm_control_gen atomically under s_frame_advance_mutex so a cancel
+	// capturing gen immediately after activation is never fenced out by a delayed start bump.
+	const u64 gen_active = PINEServer::GetVmControlGen();
+	EXPECT_GT(gen_active, gen_before);
+	EXPECT_TRUE(PINEServer::ShouldRunFrameAdvanceCancelCallback(gen_active, PINEServer::GetVmControlGen(), false));
+	PINEServer::InterruptFrameAdvance("FrameAdvance interrupted by host FrameAdvance.");
+	EXPECT_FALSE(PINEServer::IsFrameAdvanceWaitActive());
+	EXPECT_GT(PINEServer::GetVmControlGen(), gen_active);
+	{
+		const std::lock_guard lock(waiter->mutex);
+		EXPECT_TRUE(waiter->cancelled);
+		EXPECT_EQ(waiter->error_code, PINEServer::ProbeErrorCode::CorruptOrInvalidState);
+		EXPECT_EQ(waiter->error_msg, "FrameAdvance interrupted by host FrameAdvance.");
+	}
+	EXPECT_FALSE(PINEServer::ShouldRunFrameAdvanceCancelCallback(gen_before, PINEServer::GetVmControlGen(), false));
+
+	// Waiter epoch jump clears active waiter and reports CorruptOrInvalidState without pausing.
+	auto waiter2 = std::make_shared<PINEServer::FrameAdvanceWaiter>();
+	waiter2->start_epoch = 10u;
+	waiter2->remaining_frames = 2u;
+	PINEServer::SetActiveFrameAdvanceWaiter(waiter2);
+	EXPECT_EQ(PINEServer::StepFrameAdvanceOnVSync(11u), FrameAdvanceAction::AbortEpochJump);
+	EXPECT_FALSE(PINEServer::IsFrameAdvanceWaitActive());
+	{
+		const std::lock_guard lock(waiter2->mutex);
+		EXPECT_TRUE(waiter2->done);
+		EXPECT_EQ(waiter2->error_code, PINEServer::ProbeErrorCode::CorruptOrInvalidState);
+	}
+}
+
+TEST(ProbePINE, ClientSocketDisconnectDetection)
+{
+#ifdef _WIN32
+	using TestSock = SOCKET;
+	constexpr TestSock kInvalidSock = INVALID_SOCKET;
+	constexpr int kShutWr = SD_SEND;
+	WSADATA wsa{};
+	ASSERT_EQ(WSAStartup(MAKEWORD(2, 2), &wsa), 0);
+	auto close_sock = [](TestSock& s) {
+		if (s != INVALID_SOCKET)
+		{
+			closesocket(s);
+			s = INVALID_SOCKET;
+		}
+	};
+	auto make_pair = [](TestSock& server, TestSock& client) {
+		server = INVALID_SOCKET;
+		client = INVALID_SOCKET;
+		SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		ASSERT_NE(listener, INVALID_SOCKET);
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		addr.sin_port = 0;
+		ASSERT_EQ(bind(listener, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+		ASSERT_EQ(listen(listener, 1), 0);
+		int alen = sizeof(addr);
+		ASSERT_EQ(getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+		client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		ASSERT_NE(client, INVALID_SOCKET);
+		ASSERT_EQ(connect(client, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+		server = accept(listener, nullptr, nullptr);
+		closesocket(listener);
+		ASSERT_NE(server, INVALID_SOCKET);
+	};
+	auto set_rst = [](TestSock s) {
+		linger lg{1, 0};
+		ASSERT_EQ(setsockopt(s, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg), sizeof(lg)), 0);
+	};
+#else
+	using TestSock = int;
+	constexpr TestSock kInvalidSock = -1;
+	constexpr int kShutWr = SHUT_WR;
+	auto close_sock = [](TestSock& s) {
+		if (s >= 0)
+		{
+			close(s);
+			s = -1;
+		}
+	};
+	auto make_pair = [](TestSock& server, TestSock& client) {
+		int fds[2] = {-1, -1};
+		ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+		server = fds[0];
+		client = fds[1];
+	};
+	auto set_rst = [](TestSock s) {
+		linger lg{1, 0};
+		ASSERT_EQ(setsockopt(s, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)), 0);
+	};
+#endif
+
+	auto wait_disc = [](TestSock s, bool want) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+		while (std::chrono::steady_clock::now() < deadline)
+		{
+			if (PINEServer::IsClientSocketDisconnected(static_cast<intptr_t>(s)) == want)
+				return true;
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		return PINEServer::IsClientSocketDisconnected(static_cast<intptr_t>(s)) == want;
+	};
+
+	// (f) Invalid socket -> true.
+	EXPECT_TRUE(PINEServer::IsClientSocketDisconnected(static_cast<intptr_t>(kInvalidSock)));
+
+	// (a) Idle connected -> false; (b) pipelined unread byte -> false and byte preserved verbatim; (c) FIN -> true.
+	{
+		TestSock srv = kInvalidSock, cli = kInvalidSock;
+		make_pair(srv, cli);
+		EXPECT_FALSE(PINEServer::IsClientSocketDisconnected(static_cast<intptr_t>(srv)));
+		const char sent = 0x5A;
+		ASSERT_EQ(send(cli, &sent, 1, 0), 1);
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		EXPECT_FALSE(PINEServer::IsClientSocketDisconnected(static_cast<intptr_t>(srv)));
+		char recvd = 0;
+		ASSERT_EQ(recv(srv, &recvd, 1, 0), 1);
+		EXPECT_EQ(recvd, sent);
+		close_sock(cli);
+		EXPECT_TRUE(wait_disc(srv, true));
+		close_sock(srv);
+	}
+
+	// (d) RST close (SO_LINGER {1,0}) -> true.
+	{
+		TestSock srv = kInvalidSock, cli = kInvalidSock;
+		make_pair(srv, cli);
+		set_rst(cli);
+		close_sock(cli);
+		EXPECT_TRUE(wait_disc(srv, true));
+		close_sock(srv);
+	}
+
+	// (e) Half-close (shutdown write side) -> true (documented limit).
+	{
+		TestSock srv = kInvalidSock, cli = kInvalidSock;
+		make_pair(srv, cli);
+		ASSERT_EQ(shutdown(cli, kShutWr), 0);
+		EXPECT_TRUE(wait_disc(srv, true));
+		close_sock(cli);
+		close_sock(srv);
+	}
+
+#if defined(_WIN32) || defined(__linux__)
+	// (g) Pipelined unread byte followed by FIN -> true on Windows 10 2004+ / Linux.
+	{
+		TestSock srv = kInvalidSock, cli = kInvalidSock;
+		make_pair(srv, cli);
+		const char sent = 0x33;
+		ASSERT_EQ(send(cli, &sent, 1, 0), 1);
+		close_sock(cli);
+		EXPECT_TRUE(wait_disc(srv, true));
+		close_sock(srv);
+	}
+
+	// (h) Pipelined unread byte followed by RST -> true.
+	{
+		TestSock srv = kInvalidSock, cli = kInvalidSock;
+		make_pair(srv, cli);
+		const char sent = 0x44;
+		ASSERT_EQ(send(cli, &sent, 1, 0), 1);
+		set_rst(cli);
+		close_sock(cli);
+		EXPECT_TRUE(wait_disc(srv, true));
+		close_sock(srv);
+	}
+#endif
+
+#ifdef _WIN32
+	WSACleanup();
+#endif
+}
+
+TEST(ProbePINE, GameInfoPayloadClamping)
+{
+	const std::string long_serial(80, 'S');
+	const std::string long_version(80, 'V');
+	const std::string long_title(300, 'T');
+	const std::string long_elf(1200, 'E');
+
+	std::vector<u8> reply(5, 0);
+	PINEServer::BuildGameInfoPayload(0x1122334455667788ULL, 0xAABBCCDDu, 0x12345678u,
+		long_serial, long_version, long_title, long_elf, reply);
+
+	ASSERT_GE(reply.size(), 5u + 24u);
+	u64 epoch = 0;
+	u32 disc_crc = 0;
+	u32 cur_crc = 0;
+	u16 serial_len = 0, version_len = 0, title_len = 0, elf_len = 0;
+	std::memcpy(&epoch, reply.data() + 5, 8);
+	std::memcpy(&disc_crc, reply.data() + 13, 4);
+	std::memcpy(&cur_crc, reply.data() + 17, 4);
+	std::memcpy(&serial_len, reply.data() + 21, 2);
+	std::memcpy(&version_len, reply.data() + 23, 2);
+	std::memcpy(&title_len, reply.data() + 25, 2);
+	std::memcpy(&elf_len, reply.data() + 27, 2);
+	EXPECT_EQ(epoch, 0x1122334455667788ULL);
+	EXPECT_EQ(disc_crc, 0xAABBCCDDu);
+	EXPECT_EQ(cur_crc, 0x12345678u);
+	EXPECT_EQ(serial_len, 64u);
+	EXPECT_EQ(version_len, 64u);
+	EXPECT_EQ(title_len, 255u);
+	EXPECT_EQ(elf_len, 1024u);
+	ASSERT_EQ(reply.size(), 5u + 24u + 64u + 64u + 255u + 1024u);
+}
+
+TEST(ProbePINE, CaptureGSFrameNoFrameAndBorderDefaults)
+{
+	std::vector<u8> reply(5, 0);
+	PINEServer::ProbeErrorCode err = PINEServer::ProbeErrorCode::None;
+	std::string msg;
+
+	// no_frame maps to CorruptOrInvalidState.
+	EXPECT_FALSE(PINEServer::EncodeCaptureGSFrameReply(false, true, 0, 0, {}, 1024, reply, err, msg));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::CorruptOrInvalidState);
+	EXPECT_FALSE(msg.empty());
+
+	// Non-no_frame failure maps to InternalError.
+	reply.assign(5, 0);
+	err = PINEServer::ProbeErrorCode::None;
+	msg.clear();
+	EXPECT_FALSE(PINEServer::EncodeCaptureGSFrameReply(false, false, 0, 0, {}, 1024, reply, err, msg));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::InternalError);
+	EXPECT_FALSE(msg.empty());
+
+	// Valid 2x2 opaque RGBA frame compresses to lossless PNG with magic header.
+	const std::vector<u32> pixels{0xFF000000u, 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u};
+	reply.assign(5, 0);
+	err = PINEServer::ProbeErrorCode::None;
+	msg.clear();
+	ASSERT_TRUE(PINEServer::EncodeCaptureGSFrameReply(true, false, 2, 2, pixels, 4096, reply, err, msg));
+	ASSERT_GT(reply.size(), 5u + 8u + 8u);
+	u16 w = 0, h = 0;
+	u32 png_len = 0;
+	std::memcpy(&w, reply.data() + 5, 2);
+	std::memcpy(&h, reply.data() + 7, 2);
+	std::memcpy(&png_len, reply.data() + 9, 4);
+	EXPECT_EQ(w, 2u);
+	EXPECT_EQ(h, 2u);
+	EXPECT_EQ(reply.size(), 5u + 8u + png_len);
+	const std::array<u8, 8> png_sig{{0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au}};
+	EXPECT_EQ(std::memcmp(reply.data() + 13, png_sig.data(), png_sig.size()), 0);
+
+	// Tight max_reply_bytes maps to TooLarge.
+	reply.assign(5, 0);
+	err = PINEServer::ProbeErrorCode::None;
+	msg.clear();
+	EXPECT_FALSE(PINEServer::EncodeCaptureGSFrameReply(true, false, 2, 2, pixels, 10, reply, err, msg));
+	EXPECT_EQ(err, PINEServer::ProbeErrorCode::TooLarge);
 }

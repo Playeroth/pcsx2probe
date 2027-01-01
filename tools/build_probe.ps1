@@ -206,21 +206,29 @@ if (-not $SkipValidate) {
         "ProbeSPU2.FreezeLoadResetsProbeAfterCyclesThawed",
         "ProbeSPU2.FreezeLoadRejectsIncompatibleAndCorruptDataWithoutResettingProbe",
         "ProbeSPU2.FiveStateContinuityOverflowDiscontinuityShutdownResetRestart",
+        "ProbeSPU2.ResetCountOnlyOnRealResetAndKeyEventsWhileOff",
         "ProbePad.FreezeReadClearsAllSlotsAndBufferedHistoryPreservingPollCounter",
         "ProbePad.FreezeReadRejectsInvalidTypeAndCorruptMismatchWithoutClearingProbe",
         "ProbePad.OverrideClearPreservesHistoryWhileDiscontinuityClearsHistory",
+        "ProbePad.OverrideMode1RejectsNonzeroStartOrDuration",
         "ProbeGS.DiscontinuityInvalidatesCommittedAndRingFramesPreservingMonotonicSeq",
         "ProbeGS.SharedSnapshotNoDeepCopyAndDiscontinuity",
+        "ProbeGS.DisabledVsEnabledEmptyFrameAndVsyncPacketId",
         "ProbeEETrace.SQC2UsesVU0RegisterAndFull128BitChangeDetection",
         "ProbeEETrace.PartialStoresMatchExactByteSpanAndValue",
         "ProbePINE.CapabilitiesDispatchFramingWireAndClearRange",
         "ProbePINE.ReadOnlyClassificationAndCommandPeek",
+        "ProbePINE.ReadGSPrimDisabledVsEmptyHeader",
         "ProbePINE.LastErrorSlotUtf8AndClear",
         "ProbePINE.BulkMemoryBoundsAndClearRange",
         "ProbePINE.RingRamBoundsValidation",
         "ProbePINE.SpeedModeValidationAndRestore",
         "ProbePINE.SaveLoadSyncRequestValidation",
         "ProbePINE.DisconnectCleanupCancellationAndSpeedRestore",
+        "ProbePINE.FrameAdvanceValidationAndCancel",
+        "ProbePINE.ClientSocketDisconnectDetection",
+        "ProbePINE.GameInfoPayloadClamping",
+        "ProbePINE.CaptureGSFrameNoFrameAndBorderDefaults",
         "ProbeSaveState.SpanLoadingBoundsAndZeroCopy",
         "ProbeSaveState.ValidateArchiveRejectsBadAndMissingFiles"
     )
@@ -315,7 +323,14 @@ if (-not $SkipValidate) {
         "test_record.Phase1ProtocolTests.test_uncovered_agent_opcodes_0x90_to_0xaa_helpers",
         "test_record.Phase1ProtocolTests.test_protocol_schema_matches_pine_h_and_probe_py",
         "test_record.Phase1ProtocolTests.test_cli_save_load_sync_slot_does_not_collide_with_pine_slot",
-        "test_record.Phase1ProtocolTests.test_read_gs_prim_ring_frame_with_prims_and_ram_blob"
+        "test_record.Phase1ProtocolTests.test_read_gs_prim_ring_frame_with_prims_and_ram_blob",
+        "test_record.Phase2AProtocolTests.test_pad_schedule_matches_pad_h_21_bytes",
+        "test_record.Phase2AProtocolTests.test_phase2a_opcodes_0xb2_0xb3_roundtrip_and_timeouts",
+        "test_record.Phase2AProtocolTests.test_call_auto_attaches_0xac_without_recursion",
+        "test_record.Phase2AProtocolTests.test_decoded_prims_and_event_records_preserve_raw_bytes",
+        "test_record.Phase2AProtocolTests.test_mem_read_cli_out_auto_chunks_and_bulk_stays_single_request",
+        "test_record.Phase2AProtocolTests.test_windows_socket_flag_errors_explicitly",
+        "test_record.Phase2AProtocolTests.test_cli_exposes_all_agent_facing_opcodes"
     )
     foreach ($ReqPy in $RequiredPyCases) {
         if (-not $ExecutedPy.Contains($ReqPy)) {

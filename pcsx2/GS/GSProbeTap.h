@@ -77,10 +77,16 @@ namespace GSProbeTap
 	using RamSampleCallback = void (*)(u64& out_ee_cycle, std::vector<u8>& out_ram_blob);
 
 	extern std::atomic<bool> s_enabled;
+	extern std::atomic<bool> s_ring_enabled;
 
 	__forceinline bool IsEnabled()
 	{
 		return s_enabled.load(std::memory_order_acquire);
+	}
+
+	__forceinline bool IsRingEnabled()
+	{
+		return s_ring_enabled.load(std::memory_order_acquire);
 	}
 
 	u32 SetConfig(bool enable, u8 prim_mask, u8 flags, u16 max_prims);
@@ -88,6 +94,7 @@ namespace GSProbeTap
 	void OnStateDiscontinuity();
 	void RecordFlush(const GSState& state, const void* vertices, const u16* indices, u32 index_count);
 	void OnVSync(const GSPrivRegSet* regs, u32 gs_vsync_count, bool idle_frame);
+	u32 GetLatestNonEmptyFrameSeq();
 	std::shared_ptr<const FrameSnapshot> ReadLatestFrame();
 	RingPopResult PopRingFrame();
 } // namespace GSProbeTap

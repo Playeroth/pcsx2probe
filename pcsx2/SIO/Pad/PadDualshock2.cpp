@@ -164,12 +164,34 @@ namespace
 } // namespace
 
 bool Pad::SetProbePadOverride(u8 unifiedSlot, u8 mode, u16 buttons_active_low, u8 rx, u8 ry, u8 lx, u8 ly,
-	u32 start_offset, u32 duration_polls, u32 run_id, ProbePadScheduleResult& out_result)
+	u32 start_offset, u32 duration_polls, u32 run_id, ProbePadScheduleResult& out_result, std::string* out_err)
 {
-	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS || mode > 2)
+	if (out_err)
+		out_err->clear();
+	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS)
+	{
+		if (out_err)
+			*out_err = "Invalid pad slot.";
 		return false;
+	}
+	if (mode > 2)
+	{
+		if (out_err)
+			*out_err = "Invalid pad override mode.";
+		return false;
+	}
+	if (mode == 1 && (start_offset != 0 || duration_polls != 0))
+	{
+		if (out_err)
+			*out_err = "mode=1 (continuous override) requires start_offset == 0 and duration_polls == 0; use mode=2 for poll-scheduled duration.";
+		return false;
+	}
 	if (mode == 2 && duration_polls == 0)
+	{
+		if (out_err)
+			*out_err = "mode=2 (scheduled override) requires duration_polls > 0.";
 		return false;
+	}
 
 	auto& slot = s_probe_pad_slots[unifiedSlot];
 	ClearProbePadSchedule(slot);
@@ -268,10 +290,28 @@ void Pad::ClearProbePadHistory(u8 unifiedSlot)
 }
 
 bool Pad::SetProbePadSchedule(u8 unifiedSlot, u8 mode, u32 tick_ee_addr, u32 run_id,
-	std::span<const ProbePadScheduleSegment> segments, ProbePadTickScheduleResult& out_result)
+	std::span<const ProbePadScheduleSegment> segments, ProbePadTickScheduleResult& out_result, std::string* out_err)
 {
-	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS || mode > 1 || segments.size() > PROBE_PAD_MAX_SCHEDULE_SEGMENTS)
+	if (out_err)
+		out_err->clear();
+	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS)
+	{
+		if (out_err)
+			*out_err = "Invalid pad slot.";
 		return false;
+	}
+	if (mode > 1)
+	{
+		if (out_err)
+			*out_err = "Invalid pad schedule mode.";
+		return false;
+	}
+	if (segments.size() > PROBE_PAD_MAX_SCHEDULE_SEGMENTS)
+	{
+		if (out_err)
+			*out_err = "Too many pad schedule segments.";
+		return false;
+	}
 
 	auto& slot = s_probe_pad_slots[unifiedSlot];
 	if (mode == 0 || segments.empty())
@@ -289,12 +329,20 @@ bool Pad::SetProbePadSchedule(u8 unifiedSlot, u8 mode, u32 tick_ee_addr, u32 run
 	}
 
 	if ((tick_ee_addr & 3u) != 0)
+	{
+		if (out_err)
+			*out_err = "tick_ee_addr must be 4-byte aligned.";
 		return false;
+	}
 
 	bool ok = false;
 	const u32 anchor = vtlb_ramRead<mem32_t>(tick_ee_addr, &ok);
 	if (!ok)
+	{
+		if (out_err)
+			*out_err = "tick_ee_addr is not readable EE RAM.";
 		return false;
+	}
 
 	std::vector<ProbePadSlotState::ScheduledSegmentEntry> entries;
 	entries.reserve(segments.size());
@@ -302,7 +350,11 @@ bool Pad::SetProbePadSchedule(u8 unifiedSlot, u8 mode, u32 tick_ee_addr, u32 run
 	for (const auto& seg : segments)
 	{
 		if (seg.ticks == 0 || total > 0xffffffffu - seg.ticks)
+		{
+			if (out_err)
+				*out_err = "Pad schedule segment ticks must be positive and not overflow u32.";
 			return false;
+		}
 		total += seg.ticks;
 		entries.push_back(ProbePadSlotState::ScheduledSegmentEntry{
 			total,
@@ -332,10 +384,16 @@ bool Pad::SetProbePadSchedule(u8 unifiedSlot, u8 mode, u32 tick_ee_addr, u32 run
 	return true;
 }
 
-bool Pad::ReadProbePadScheduleStatus(u8 unifiedSlot, ProbePadTickScheduleResult& out_result)
+bool Pad::ReadProbePadScheduleStatus(u8 unifiedSlot, ProbePadTickScheduleResult& out_result, std::string* out_err)
 {
+	if (out_err)
+		out_err->clear();
 	if (unifiedSlot >= PROBE_PAD_MAX_SLOTS)
+	{
+		if (out_err)
+			*out_err = "Invalid pad slot.";
 		return false;
+	}
 
 	const auto& slot = s_probe_pad_slots[unifiedSlot];
 	if (slot.mode == 3 && slot.schedule_active)

@@ -63,7 +63,7 @@ namespace MTGS
 	void Freeze(FreezeAction mode, FreezeData& data);
 
 	int GetCurrentVsyncQueueSize();
-	void PostVsyncStart(bool registers_written);
+	void PostVsyncStart(bool registers_written, u32 vsync_frame = 0);
 	void InitAndReadFIFO(u8* mem, u32 qwc);
 
 	void RunOnGSThread(AsyncCallType func);
@@ -76,7 +76,7 @@ namespace MTGS
 	void SetSoftwareRendering(bool software, GSInterlaceMode interlace, bool display_message = true);
 	void ToggleSoftwareRendering();
 	bool SaveMemorySnapshot(u32 window_width, u32 window_height, bool apply_aspect, bool crop_borders,
-		u32* width, u32* height, std::vector<u32>* pixels);
+		u32* width, u32* height, std::vector<u32>* pixels, u32 border_color = 0, bool* out_no_frame = nullptr);
 	void SetRunIdle(bool enabled);
 	void ResetStats();
 

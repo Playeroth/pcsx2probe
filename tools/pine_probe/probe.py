@@ -39,11 +39,49 @@ MAX_IPC_SIZE = 650000
 MAX_IPC_RETURN_SIZE = 2000000
 MAX_BULK_WRITE_BYTES = MAX_IPC_SIZE - 17
 MAX_BULK_READ_BYTES = MAX_IPC_RETURN_SIZE - 64
+CAP_SPU2_TAP = 1 << 0
+CAP_GS_TAP = 1 << 1
+CAP_PAD_SCHEDULE = 1 << 2
+CAP_OVERLAY_CONTROLS = 1 << 3
+CAP_SET_PAUSED = 1 << 4
+CAP_COMMON_CLOCK = 1 << 5
+CAP_MEMORY_WATCH = 1 << 6
+CAP_VOICE_EVENTS_CURSOR = 1 << 7
+CAP_MIX_TRACE_EPOCH = 1 << 8
+CAP_EXEC_TAP = 1 << 9
+CAP_HW_WATCHPOINT = 1 << 10
+CAP_GS_PRIM_RING = 1 << 11
+CAP_RAM_SNAPSHOT = 1 << 12
 CAP_SPU2_PROBE_STATUS = 1 << 13
 CAP_LAST_ERROR = 1 << 14
 CAP_SPEED_CONTROL = 1 << 15
 CAP_SYNC_SAVESTATE = 1 << 16
 CAP_BULK_MEMORY = 1 << 17
+CAP_FRAME_ADVANCE = 1 << 18
+CAP_GAME_INFO = 1 << 19
+GS_PRIM_HEADER = struct.Struct("<IBBH8Q2I")
+GS_VERTEX = struct.Struct("<ffIff4B")
+WATCH_EVENT = struct.Struct("<3Q5IBBH2I")
+EXEC_TRACE_EVENT = struct.Struct("<2Q2IBBH12I")
+HW_WATCH_EVENT = struct.Struct("<2Q2I4B5I")
+FRAME_ADVANCE_STOP_REASONS = {0: "completed", 1: "non_empty_draw"}
+GS_PRIM_HEADER_FIELDS = (
+    "draw_order prim_type prim_flags vertex_count tex0 clamp alpha test "
+    "frame zbuf scissor tex1 xyoffset_x xyoffset_y"
+).split()
+GS_VERTEX_FIELDS = "x y z u v r g b a".split()
+WATCH_EVENT_FIELDS = (
+    "session_epoch prev_ee_cycles ee_cycles prev_spu2_ticks spu2_ticks "
+    "prev_vsync_frame vsync_frame pad_poll_seq watch_id sample_point event_flags old_val new_val"
+).split()
+EXEC_TRACE_FIELDS = (
+    "session_epoch ee_cycles vsync_frame pad_poll_seq tap_id event_flags reserved "
+    "pc ra sp v0 v1 a0 a1 a2 a3 s0 s1 f12_bits"
+).split()
+HW_WATCH_FIELDS = (
+    "session_epoch ee_cycles vsync_frame pad_poll_seq watch_id access_size "
+    "access_flags reserved pc ra access_addr old_val new_val"
+).split()
 SPEED_MODES = {"nominal": 0, "turbo": 1, "slomo": 2, "unlimited": 3}
 SPEED_MODE_NAMES = {v: k for k, v in SPEED_MODES.items()}
 MEMORY_DOMAINS = {"ee": 0, "iop": 1, "spu2": 2}
@@ -60,11 +98,12 @@ ERROR_CODE_NAMES = {
     9: "InternalError",
 }
 SLOW_OPCODE_TIMEOUTS = {
-    0x95: 5.0,
+    0x95: 10.0,
     0xA8: 8.0,
     0xA9: 8.0,
     0xAE: 20.0,
     0xAF: 20.0,
+    0xB2: 35.0,
 }
 ALL_VOICES = (1 << 48) - 1
 TAPS = {"final": 1, "core0-wet": 2, "core1-wet": 3}
@@ -83,12 +122,60 @@ def load_protocol_schema():
     return json.loads(schema_path.read_text(encoding="utf-8"))
 
 
+def decode_gs_prims(raw_prims, count=None):
+    prims = []
+    off = 0
+    end = len(raw_prims)
+    while (count is None and off < end) or (count is not None and len(prims) < count):
+        if off + GS_PRIM_HEADER.size > end:
+            raise ValueError(f"Truncated GS prim record header at offset {off}")
+        vals = GS_PRIM_HEADER.unpack_from(raw_prims, off)
+        rec = dict(zip(GS_PRIM_HEADER_FIELDS, vals, strict=True))
+        off += GS_PRIM_HEADER.size
+        vert_count = rec["vertex_count"]
+        vert_bytes = vert_count * GS_VERTEX.size
+        if off + vert_bytes > end:
+            raise ValueError(f"Truncated GS prim record payload at offset {off}")
+        rec["vertices"] = [
+            dict(zip(GS_VERTEX_FIELDS, v, strict=True))
+            for v in GS_VERTEX.iter_unpack(raw_prims[off:off + vert_bytes])
+        ]
+        off += vert_bytes
+        prims.append(rec)
+    return prims
+
+
+def decode_watch_events(raw_events):
+    if len(raw_events) % WATCH_EVENT.size != 0:
+        raise ValueError(f"Truncated watch events buffer size {len(raw_events)}")
+    return [dict(zip(WATCH_EVENT_FIELDS, ev, strict=True)) for ev in WATCH_EVENT.iter_unpack(raw_events)]
+
+
+def decode_exec_trace_events(raw_events):
+    if len(raw_events) % EXEC_TRACE_EVENT.size != 0:
+        raise ValueError(f"Truncated exec trace events buffer size {len(raw_events)}")
+    return [dict(zip(EXEC_TRACE_FIELDS, ev, strict=True)) for ev in EXEC_TRACE_EVENT.iter_unpack(raw_events)]
+
+
+def decode_hw_watch_events(raw_events):
+    if len(raw_events) % HW_WATCH_EVENT.size != 0:
+        raise ValueError(f"Truncated hw watch events buffer size {len(raw_events)}")
+    return [dict(zip(HW_WATCH_FIELDS, ev, strict=True)) for ev in HW_WATCH_EVENT.iter_unpack(raw_events)]
+
+
+def _json_default(obj):
+    if isinstance(obj, (bytes, bytearray)):
+        return obj.hex()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
 class PineRejected(RuntimeError):
     """The server replied with a failure status."""
 
-    def __init__(self, message="", error_detail=None):
+    def __init__(self, message="", error_detail=None, _error_detail_checked=False):
         super().__init__(message)
         self.error_detail = error_detail
+        self._error_detail_checked = _error_detail_checked
 
 
 class Probe:
@@ -113,6 +200,7 @@ class Probe:
             if prev_timeout is None or want_timeout > prev_timeout:
                 self.sock.settimeout(want_timeout)
                 restore_timeout = True
+        rejected = None
         try:
             self.sock.sendall(struct.pack("<IB", 5 + len(args), op) + args)
             total, status = struct.unpack("<IB", self.recv_exact(5))
@@ -120,17 +208,31 @@ class Probe:
                 raise ValueError(f"Invalid PINE reply length {total}")
             data = self.recv_exact(total - 5)
             if status:
-                raise PineRejected(f"PINE rejected opcode 0x{op:02x}")
-            return data
+                rejected = PineRejected(f"PINE rejected opcode 0x{op:02x}")
+            else:
+                return data
         finally:
             if restore_timeout:
                 self.sock.settimeout(prev_timeout)
+        if op >= 0x80 and op not in (0x99, 0xAC):
+            try:
+                detail = self.last_error(clear=False)
+            except (PineRejected, OSError, ValueError):
+                detail = None
+            rejected._error_detail_checked = True
+            if detail is not None and detail["failed_opcode"] == op and detail["error_code"] != 0:
+                raise PineRejected(
+                    f"PINE rejected opcode 0x{op:02x} ({detail['error_name']}): {detail['message']}",
+                    error_detail=detail,
+                    _error_detail_checked=True,
+                ) from rejected
+        raise rejected
 
     def call_with_error_detail(self, op, args=b"", timeout=None):
         try:
             return self.call(op, args, timeout=timeout) if timeout is not None else self.call(op, args)
         except PineRejected as exc:
-            if op < 0x80:
+            if exc.error_detail is not None or exc._error_detail_checked or op < 0x80 or op in (0x99, 0xAC):
                 raise
             try:
                 detail = self.last_error(clear=False)
@@ -254,11 +356,26 @@ class Probe:
             "opcode_mask": opcode_mask,
             "feature_flags": feature_flags,
             "session_epoch": session_epoch,
+            "has_spu2_tap": bool(feature_flags & CAP_SPU2_TAP),
+            "has_gs_tap": bool(feature_flags & CAP_GS_TAP),
+            "has_pad_schedule": bool(feature_flags & CAP_PAD_SCHEDULE),
+            "has_overlay_controls": bool(feature_flags & CAP_OVERLAY_CONTROLS),
+            "has_set_paused": bool(feature_flags & CAP_SET_PAUSED),
+            "has_common_clock": bool(feature_flags & CAP_COMMON_CLOCK),
+            "has_memory_watch": bool(feature_flags & CAP_MEMORY_WATCH),
+            "has_voice_events_cursor": bool(feature_flags & CAP_VOICE_EVENTS_CURSOR),
+            "has_mix_trace_epoch": bool(feature_flags & CAP_MIX_TRACE_EPOCH),
+            "has_exec_tap": bool(feature_flags & CAP_EXEC_TAP),
+            "has_hw_watchpoint": bool(feature_flags & CAP_HW_WATCHPOINT),
+            "has_gs_prim_ring": bool(feature_flags & CAP_GS_PRIM_RING),
+            "has_ram_snapshot": bool(feature_flags & CAP_RAM_SNAPSHOT),
             "has_spu2_probe_status": bool(feature_flags & CAP_SPU2_PROBE_STATUS),
             "has_last_error": bool(feature_flags & CAP_LAST_ERROR),
             "has_speed_control": bool(feature_flags & CAP_SPEED_CONTROL),
             "has_sync_savestate": bool(feature_flags & CAP_SYNC_SAVESTATE),
             "has_bulk_memory": bool(feature_flags & CAP_BULK_MEMORY),
+            "has_frame_advance": bool(feature_flags & CAP_FRAME_ADVANCE),
+            "has_game_info": bool(feature_flags & CAP_GAME_INFO),
         }
 
     def spu2_status(self):
@@ -439,7 +556,7 @@ class Probe:
         for seg in segments:
             payload.extend(struct.pack("<IHBBBB", *seg))
         data = self.call(0x91, bytes(payload))
-        active, anchor_tick, tick_index, total_ticks, ret_run_id, vsync_count = struct.unpack("<BQQQII", data)
+        active, anchor_tick, tick_index, total_ticks, ret_run_id, vsync_count = struct.unpack("<BIIIII", data)
         return {
             "active": bool(active),
             "anchor_tick": anchor_tick,
@@ -451,7 +568,7 @@ class Probe:
 
     def read_pad_schedule_status(self, port=0):
         data = self.call(0x92, struct.pack("<B", port))
-        active, anchor_tick, tick_index, total_ticks, run_id, vsync_count = struct.unpack("<BQQQII", data)
+        active, anchor_tick, tick_index, total_ticks, run_id, vsync_count = struct.unpack("<BIIIII", data)
         return {
             "active": bool(active),
             "anchor_tick": anchor_tick,
@@ -469,6 +586,7 @@ class Probe:
     def read_gs_prim_frame(self):
         data = self.call(0x94)
         version, frame_seq, gs_vsync_count, disp_w, disp_h, fb_bp, total_prims, returned_prims, dropped_prims, head_evicted_prims = struct.unpack_from("<HIIHHIIIII", data, 0)
+        raw_prims = bytes(data[34:])
         return {
             "version": version,
             "frame_seq": frame_seq,
@@ -480,7 +598,8 @@ class Probe:
             "returned_prims": returned_prims,
             "dropped_prims": dropped_prims,
             "head_evicted_prims": head_evicted_prims,
-            "raw_prims": bytes(data[34:]),
+            "raw_prims": raw_prims,
+            "prims": decode_gs_prims(raw_prims, returned_prims),
         }
 
     def capture_gs_frame(self, width=0, height=0, flags=0):
@@ -527,6 +646,7 @@ class Probe:
     def read_watch_events(self, max_events=256, flags=0):
         data = self.call(0x9C, struct.pack("<HBB", max_events, flags, 0))
         session_epoch, returned, remaining, total_hits, overwritten, dropped, discontinuities, active_count, ring_state, _reserved = struct.unpack_from("<Q6IBBH", data, 0)
+        raw_events = bytes(data[36:])
         return {
             "session_epoch": session_epoch,
             "returned": returned,
@@ -537,7 +657,8 @@ class Probe:
             "discontinuities": discontinuities,
             "active_count": active_count,
             "ring_state": ring_state,
-            "raw_events": bytes(data[36:]),
+            "raw_events": raw_events,
+            "events": decode_watch_events(raw_events),
         }
 
     def reset_memory_watches(self, mode=1):
@@ -580,6 +701,7 @@ class Probe:
     def read_exec_trace(self, max_events=256, flags=0):
         data = self.call(0xA1, struct.pack("<HBB", max_events, flags, 0))
         session_epoch, returned, remaining, total_hits, overwritten, dropped, discontinuities, active_count, ring_state, _reserved = struct.unpack_from("<Q6IBBH", data, 0)
+        raw_events = bytes(data[36:])
         return {
             "session_epoch": session_epoch,
             "returned": returned,
@@ -590,7 +712,8 @@ class Probe:
             "discontinuities": discontinuities,
             "active_count": active_count,
             "ring_state": ring_state,
-            "raw_events": bytes(data[36:]),
+            "raw_events": raw_events,
+            "events": decode_exec_trace_events(raw_events),
         }
 
     def reset_exec_taps(self, mode=1):
@@ -606,6 +729,7 @@ class Probe:
     def read_hw_watch_events(self, max_events=256, flags=0):
         data = self.call(0xA4, struct.pack("<HBB", max_events, flags, 0))
         session_epoch, returned, remaining, total_hits, overwritten, dropped, discontinuities, active_count, ring_state, _reserved = struct.unpack_from("<Q6IBBH", data, 0)
+        raw_events = bytes(data[36:])
         return {
             "session_epoch": session_epoch,
             "returned": returned,
@@ -616,7 +740,8 @@ class Probe:
             "discontinuities": discontinuities,
             "active_count": active_count,
             "ring_state": ring_state,
-            "raw_events": bytes(data[36:]),
+            "raw_events": raw_events,
+            "events": decode_hw_watch_events(raw_events),
         }
 
     def reset_hw_watchpoints(self, mode=1):
@@ -653,6 +778,7 @@ class Probe:
         off += 18
         if off + ram_len != len(data):
             raise ValueError(f"Invalid GS prim ring RAM blob length {ram_len} (remaining {len(data) - off})")
+        raw_prims = bytes(data[34:prims_end])
         return {
             "version": version,
             "frame_seq": frame_seq,
@@ -664,7 +790,8 @@ class Probe:
             "returned_prims": returned_prims,
             "dropped_prims": dropped_prims,
             "head_evicted_prims": head_evicted_prims,
-            "raw_prims": bytes(data[34:prims_end]),
+            "raw_prims": raw_prims,
+            "prims": decode_gs_prims(raw_prims, returned_prims),
             "buffered_remaining": buffered_remaining,
             "ring_dropped_frames": ring_dropped_frames,
             "ee_cycle": ee_cycle,
@@ -770,6 +897,44 @@ class Probe:
             "size": ret_size,
         }
 
+    def frame_advance(self, num_frames=1, stop_on_non_empty_draw=False):
+        flags = 1 if stop_on_non_empty_draw else 0
+        data = self.call(0xB2, struct.pack("<HBB", int(num_frames), flags, 0))
+        stop_reason, _reserved, frames_elapsed, vsync_frame, latest_frame_seq, session_epoch = struct.unpack("<BBHIIQ", data)
+        return {
+            "stop_reason": stop_reason,
+            "stop_reason_name": FRAME_ADVANCE_STOP_REASONS.get(stop_reason, f"unknown({stop_reason})"),
+            "frames_elapsed": frames_elapsed,
+            "vsync_frame": vsync_frame,
+            "latest_frame_seq": latest_frame_seq,
+            "session_epoch": session_epoch,
+        }
+
+    def game_info(self):
+        data = self.call(0xB3)
+        if len(data) < 24:
+            raise ValueError(f"Invalid GetGameInfo response size {len(data)}")
+        session_epoch, disc_crc, current_crc, serial_len, version_len, title_len, elf_len = struct.unpack_from("<QIIHHHH", data, 0)
+        off = 24
+        if off + serial_len + version_len + title_len + elf_len != len(data):
+            raise ValueError(f"Invalid GetGameInfo string lengths (total {len(data)})")
+        serial = bytes(data[off:off + serial_len]).decode("utf-8", errors="replace")
+        off += serial_len
+        version = bytes(data[off:off + version_len]).decode("utf-8", errors="replace")
+        off += version_len
+        title = bytes(data[off:off + title_len]).decode("utf-8", errors="replace")
+        off += title_len
+        elf_path = bytes(data[off:off + elf_len]).decode("utf-8", errors="replace")
+        return {
+            "session_epoch": session_epoch,
+            "disc_crc": disc_crc,
+            "current_crc": current_crc,
+            "serial": serial,
+            "version": version,
+            "title": title,
+            "elf_path": elf_path,
+        }
+
 
 def number(arg):
     return int(arg, 0)
@@ -777,6 +942,8 @@ def number(arg):
 
 def open_socket(slot, socket_path=None, timeout=2):
     if os.name == "nt":
+        if socket_path is not None:
+            raise ValueError("--socket is not supported on Windows; use --slot (TCP 127.0.0.1)")
         sock = socket.create_connection(("127.0.0.1", slot), timeout=timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     else:
@@ -792,7 +959,7 @@ def open_socket(slot, socket_path=None, timeout=2):
     return sock
 
 
-def main():
+def build_arg_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--slot", type=int, default=28011)
     parser.add_argument("--socket", help="Override the Unix socket path")
@@ -803,6 +970,7 @@ def main():
     commands.add_parser("capabilities")
     commands.add_parser("clock")
     commands.add_parser("spu2-status")
+    commands.add_parser("game-info")
     last_err = commands.add_parser("last-error")
     last_err.add_argument("--clear", action="store_true")
     speed = commands.add_parser("speed")
@@ -818,6 +986,7 @@ def main():
     mem_read.add_argument("domain", choices=sorted(MEMORY_DOMAINS))
     mem_read.add_argument("address", type=number)
     mem_read.add_argument("size", type=number)
+    mem_read.add_argument("--out", type=Path, help="Write raw bytes to file (auto-chunks above MAX_BULK_READ_BYTES)")
     mem_write = commands.add_parser("mem-write")
     mem_write.add_argument("domain", choices=sorted(MEMORY_DOMAINS))
     mem_write.add_argument("address", type=number)
@@ -825,6 +994,9 @@ def main():
     mem_write.add_argument("--clear-icache", action="store_true")
     pause_cmd = commands.add_parser("pause")
     pause_cmd.add_argument("state", choices=("on", "off"))
+    adv_cmd = commands.add_parser("frame-advance")
+    adv_cmd.add_argument("num_frames", nargs="?", type=int, default=1)
+    adv_cmd.add_argument("--stop-on-non-empty-draw", action="store_true")
     for name in ("iop-read32", "iop-write32", "spu2-ram"):
         cmd = commands.add_parser(name)
         cmd.add_argument("address", type=number)
@@ -832,6 +1004,116 @@ def main():
             cmd.add_argument("value", type=number)
         if name == "spu2-ram":
             cmd.add_argument("words", type=number)
+    vm_cmd = commands.add_parser("set-voice-mask")
+    vm_cmd.add_argument("mask", type=number)
+    tap_cmd = commands.add_parser("set-pcm-tap")
+    tap_cmd.add_argument("tap", type=str)
+    commands.add_parser("read-pcm")
+    rev_cmd = commands.add_parser("set-reverb-returns")
+    rev_cmd.add_argument("returns", type=number)
+    commands.add_parser("read-voice-events")
+    smt_cmd = commands.add_parser("start-mix-trace")
+    smt_cmd.add_argument("game_crc", type=number)
+    smt_cmd.add_argument("--input-mask", type=number)
+    rmt_cmd = commands.add_parser("read-mix-trace")
+    rmt_cmd.add_argument("epoch", type=number)
+    rmt_cmd.add_argument("count", type=number)
+    im_cmd = commands.add_parser("set-input-mask")
+    im_cmd.add_argument("mask", nargs="?", type=number)
+    po_cmd = commands.add_parser("set-pad-override")
+    po_cmd.add_argument("--port", type=int, default=0)
+    po_cmd.add_argument("--mode", type=int, default=0)
+    po_cmd.add_argument("--buttons", type=number, default=0xFFFF)
+    po_cmd.add_argument("--rx", type=number, default=0x7F)
+    po_cmd.add_argument("--ry", type=number, default=0x7F)
+    po_cmd.add_argument("--lx", type=number, default=0x7F)
+    po_cmd.add_argument("--ly", type=number, default=0x7F)
+    po_cmd.add_argument("--start-offset", type=int, default=0)
+    po_cmd.add_argument("--duration-polls", type=int, default=0)
+    po_cmd.add_argument("--run-id", type=int, default=0)
+    pe_cmd = commands.add_parser("read-pad-events")
+    pe_cmd.add_argument("--port", type=int, default=0)
+    we_cmd = commands.add_parser("write-ee-code32")
+    we_cmd.add_argument("address", type=number)
+    we_cmd.add_argument("value", type=number)
+    ps_cmd = commands.add_parser("set-pad-schedule")
+    ps_cmd.add_argument("port", type=int)
+    ps_cmd.add_argument("mode", type=int)
+    ps_cmd.add_argument("tick_ee_addr", type=number)
+    ps_cmd.add_argument("run_id", type=number)
+    ps_cmd.add_argument("segments_json", type=str)
+    pss_cmd = commands.add_parser("read-pad-schedule-status")
+    pss_cmd.add_argument("--port", type=int, default=0)
+    gpt_cmd = commands.add_parser("set-gs-prim-tap")
+    gpt_cmd.add_argument("enable", type=int)
+    gpt_cmd.add_argument("--prim-mask", type=number, default=0x7F)
+    gpt_cmd.add_argument("--flags", type=number, default=0)
+    gpt_cmd.add_argument("--max-prims", type=int, default=1024)
+    commands.add_parser("read-gs-prim-frame")
+    cgf_cmd = commands.add_parser("capture-gs-frame")
+    cgf_cmd.add_argument("--width", type=int, default=0)
+    cgf_cmd.add_argument("--height", type=int, default=0)
+    cgf_cmd.add_argument("--flags", type=number, default=0)
+    cgf_cmd.add_argument("--out", type=Path)
+    smw_cmd = commands.add_parser("set-memory-watch")
+    smw_cmd.add_argument("slot_id", type=int)
+    smw_cmd.add_argument("action", type=int)
+    smw_cmd.add_argument("domain", type=int)
+    smw_cmd.add_argument("width", type=int)
+    smw_cmd.add_argument("address", type=number)
+    smw_cmd.add_argument("condition", type=int)
+    smw_cmd.add_argument("compare_value", type=number)
+    smw_cmd.add_argument("compare_mask", type=number)
+    smw_cmd.add_argument("--post-trigger-events", type=int, default=0)
+    smw_cmd.add_argument("--sample-mask", type=int, default=1)
+    smw_cmd.add_argument("--flags", type=int, default=0)
+    rwe_cmd = commands.add_parser("read-watch-events")
+    rwe_cmd.add_argument("--max-events", type=int, default=256)
+    rwe_cmd.add_argument("--flags", type=int, default=0)
+    rmw_cmd = commands.add_parser("reset-memory-watches")
+    rmw_cmd.add_argument("--mode", type=int, default=1)
+    rve_cmd = commands.add_parser("read-voice-events-ex")
+    rve_cmd.add_argument("--start-cursor", type=int, default=0)
+    rve_cmd.add_argument("--max-events", type=int, default=256)
+    rmte_cmd = commands.add_parser("read-mix-trace-ex")
+    rmte_cmd.add_argument("epoch", type=number)
+    rmte_cmd.add_argument("count", type=number)
+    set_cmd = commands.add_parser("set-exec-tap")
+    set_cmd.add_argument("slot_id", type=int)
+    set_cmd.add_argument("action", type=int)
+    set_cmd.add_argument("flags", type=number)
+    set_cmd.add_argument("pc_addr", type=number)
+    set_cmd.add_argument("--max-hits", type=int, default=0)
+    ret_cmd = commands.add_parser("read-exec-trace")
+    ret_cmd.add_argument("--max-events", type=int, default=256)
+    ret_cmd.add_argument("--flags", type=int, default=0)
+    rzet_cmd = commands.add_parser("reset-exec-taps")
+    rzet_cmd.add_argument("--mode", type=int, default=1)
+    shw_cmd = commands.add_parser("set-hw-watchpoint")
+    shw_cmd.add_argument("slot_id", type=int)
+    shw_cmd.add_argument("action", type=int)
+    shw_cmd.add_argument("cond_mask", type=number)
+    shw_cmd.add_argument("flags", type=number)
+    shw_cmd.add_argument("start_addr", type=number)
+    shw_cmd.add_argument("end_addr", type=number)
+    shw_cmd.add_argument("--max-hits", type=int, default=0)
+    rhw_cmd = commands.add_parser("read-hw-watch-events")
+    rhw_cmd.add_argument("--max-events", type=int, default=256)
+    rhw_cmd.add_argument("--flags", type=int, default=0)
+    rzhw_cmd = commands.add_parser("reset-hw-watchpoints")
+    rzhw_cmd.add_argument("--mode", type=int, default=1)
+    sgr_cmd = commands.add_parser("set-gs-prim-ring")
+    sgr_cmd.add_argument("enable", type=int)
+    sgr_cmd.add_argument("--capacity", type=int, default=60)
+    sgr_cmd.add_argument("--skip-empty", action="store_true")
+    sgr_cmd.add_argument("--ranges-json", type=str, default="[]")
+    commands.add_parser("read-gs-prim-ring-frame")
+    srs_cmd = commands.add_parser("save-ram-snapshot")
+    srs_cmd.add_argument("slot_id", type=int)
+    lrs_cmd = commands.add_parser("load-ram-snapshot")
+    lrs_cmd.add_argument("slot_id", type=int)
+    crs_cmd = commands.add_parser("clear-ram-snapshots")
+    crs_cmd.add_argument("slot_id", nargs="?", type=int)
     capture = commands.add_parser("capture")
     capture.add_argument("seconds", type=float)
     capture.add_argument("output", type=Path)
@@ -840,6 +1122,11 @@ def main():
     capture.add_argument("--reverb-returns", type=number, choices=range(4), default=3)
     capture.add_argument("--input", type=number, choices=range(4),
                          help="enable bits for each core's input stream (and CDDA on core 1)")
+    return parser
+
+
+def main():
+    parser = build_arg_parser()
     args = parser.parse_args()
     if args.schema:
         print(json.dumps(load_protocol_schema(), indent=2))
@@ -859,6 +1146,8 @@ def main():
             print(json.dumps(probe.clock(), indent=2))
         elif args.command == "spu2-status":
             print(json.dumps(probe.spu2_status(), indent=2))
+        elif args.command == "game-info":
+            print(json.dumps(probe.game_info(), indent=2))
         elif args.command == "last-error":
             print(json.dumps(probe.last_error(clear=args.clear), indent=2))
         elif args.command == "speed":
@@ -868,17 +1157,105 @@ def main():
         elif args.command == "load-sync":
             print(json.dumps(probe.load_state_sync(slot=args.state_slot, path=args.path, backup=args.backup), indent=2))
         elif args.command == "mem-read":
-            print(probe.read_memory_bulk(args.domain, args.address, args.size).hex())
+            if args.out is not None:
+                if args.size <= 0:
+                    parser.error("mem-read --out requires size > 0")
+                remaining = args.size
+                offset = 0
+                chunks = 0
+                with args.out.open("wb") as out_f:
+                    while remaining > 0:
+                        take = min(remaining, MAX_BULK_READ_BYTES)
+                        out_f.write(probe.read_memory_bulk(args.domain, args.address + offset, take))
+                        offset += take
+                        remaining -= take
+                        chunks += 1
+                print(json.dumps({"domain": args.domain, "address": args.address, "size": args.size, "chunks": chunks, "out": str(args.out)}, indent=2))
+            else:
+                print(probe.read_memory_bulk(args.domain, args.address, args.size).hex())
         elif args.command == "mem-write":
             print(json.dumps(probe.write_memory_bulk(args.domain, args.address, bytes.fromhex(args.hex_bytes), clear_icache=args.clear_icache), indent=2))
         elif args.command == "pause":
             print(json.dumps(probe.set_paused(args.state == "on"), indent=2))
+        elif args.command == "frame-advance":
+            print(json.dumps(probe.frame_advance(args.num_frames, stop_on_non_empty_draw=args.stop_on_non_empty_draw), indent=2))
         elif args.command == "iop-read32":
             print(f"0x{probe.read_iop32(args.address):08x}")
         elif args.command == "iop-write32":
             probe.write_iop32(args.address, args.value)
         elif args.command == "spu2-ram":
             print(probe.read_spu2_ram(args.address, args.words).hex())
+        elif args.command == "set-voice-mask":
+            probe.set_voice_mask(args.mask)
+        elif args.command == "set-pcm-tap":
+            probe.set_pcm_tap(args.tap)
+        elif args.command == "read-pcm":
+            tick, count, raw = probe.read_pcm()
+            print(json.dumps({"first_tick": tick, "count": count, "pcm_hex": raw.hex()}, indent=2))
+        elif args.command == "set-reverb-returns":
+            probe.set_reverb_returns(args.returns)
+        elif args.command == "read-voice-events":
+            events, lost = probe.read_voice_events()
+            print(json.dumps({"events": events, "lost": lost}, indent=2))
+        elif args.command == "start-mix-trace":
+            print(json.dumps(probe.start_mix_trace(args.game_crc, input_mask=args.input_mask), indent=2))
+        elif args.command == "read-mix-trace":
+            print(json.dumps(probe.read_mix_trace(args.epoch, args.count), indent=2, default=_json_default))
+        elif args.command == "set-input-mask":
+            print(json.dumps({"input_mask": probe.set_input_mask(args.mask)}, indent=2))
+        elif args.command == "set-pad-override":
+            print(json.dumps(probe.set_pad_override(args.port, args.mode, args.buttons, args.rx, args.ry, args.lx, args.ly, args.start_offset, args.duration_polls, args.run_id), indent=2))
+        elif args.command == "read-pad-events":
+            print(json.dumps(probe.read_pad_events(args.port), indent=2))
+        elif args.command == "write-ee-code32":
+            probe.write_ee_code32(args.address, args.value)
+        elif args.command == "set-pad-schedule":
+            print(json.dumps(probe.set_pad_schedule(args.port, args.mode, args.tick_ee_addr, args.run_id, json.loads(args.segments_json)), indent=2))
+        elif args.command == "read-pad-schedule-status":
+            print(json.dumps(probe.read_pad_schedule_status(args.port), indent=2))
+        elif args.command == "set-gs-prim-tap":
+            print(json.dumps(probe.set_gs_prim_tap(bool(args.enable), args.prim_mask, args.flags, args.max_prims), indent=2))
+        elif args.command == "read-gs-prim-frame":
+            print(json.dumps(probe.read_gs_prim_frame(), indent=2, default=_json_default))
+        elif args.command == "capture-gs-frame":
+            cap = probe.capture_gs_frame(args.width, args.height, args.flags)
+            if args.out is not None:
+                args.out.write_bytes(cap["png"])
+                print(json.dumps({"width": cap["width"], "height": cap["height"], "png_bytes": len(cap["png"]), "out": str(args.out)}, indent=2))
+            else:
+                print(json.dumps(cap, indent=2, default=_json_default))
+        elif args.command == "set-memory-watch":
+            print(json.dumps(probe.set_memory_watch(args.slot_id, args.action, args.domain, args.width, args.address, args.condition, args.compare_value, args.compare_mask, args.post_trigger_events, args.sample_mask, args.flags), indent=2))
+        elif args.command == "read-watch-events":
+            print(json.dumps(probe.read_watch_events(args.max_events, args.flags), indent=2, default=_json_default))
+        elif args.command == "reset-memory-watches":
+            print(json.dumps(probe.reset_memory_watches(args.mode), indent=2))
+        elif args.command == "read-voice-events-ex":
+            print(json.dumps(probe.read_voice_events_ex(args.start_cursor, args.max_events), indent=2))
+        elif args.command == "read-mix-trace-ex":
+            print(json.dumps(probe.read_mix_trace_ex(args.epoch, args.count), indent=2, default=_json_default))
+        elif args.command == "set-exec-tap":
+            print(json.dumps(probe.set_exec_tap(args.slot_id, args.action, args.flags, args.pc_addr, args.max_hits), indent=2))
+        elif args.command == "read-exec-trace":
+            print(json.dumps(probe.read_exec_trace(args.max_events, args.flags), indent=2, default=_json_default))
+        elif args.command == "reset-exec-taps":
+            print(json.dumps(probe.reset_exec_taps(args.mode), indent=2))
+        elif args.command == "set-hw-watchpoint":
+            print(json.dumps(probe.set_hw_watchpoint(args.slot_id, args.action, args.cond_mask, args.flags, args.start_addr, args.end_addr, args.max_hits), indent=2))
+        elif args.command == "read-hw-watch-events":
+            print(json.dumps(probe.read_hw_watch_events(args.max_events, args.flags), indent=2, default=_json_default))
+        elif args.command == "reset-hw-watchpoints":
+            print(json.dumps(probe.reset_hw_watchpoints(args.mode), indent=2))
+        elif args.command == "set-gs-prim-ring":
+            print(json.dumps(probe.set_gs_prim_ring(bool(args.enable), args.capacity, args.skip_empty, json.loads(args.ranges_json)), indent=2))
+        elif args.command == "read-gs-prim-ring-frame":
+            print(json.dumps(probe.read_gs_prim_ring_frame(), indent=2, default=_json_default))
+        elif args.command == "save-ram-snapshot":
+            print(json.dumps(probe.save_ram_snapshot(args.slot_id), indent=2))
+        elif args.command == "load-ram-snapshot":
+            print(json.dumps(probe.load_ram_snapshot(args.slot_id), indent=2))
+        elif args.command == "clear-ram-snapshots":
+            print(json.dumps({"cleared": probe.clear_ram_snapshots(args.slot_id)}, indent=2))
         else:
             print(json.dumps(probe.capture(
                 args.seconds, args.output, args.tap, args.voices, args.reverb_returns,

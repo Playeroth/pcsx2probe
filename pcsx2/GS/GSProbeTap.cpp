@@ -12,6 +12,7 @@
 namespace GSProbeTap
 {
 	std::atomic<bool> s_enabled{false};
+	std::atomic<bool> s_ring_enabled{false};
 
 	namespace
 	{
@@ -38,7 +39,7 @@ namespace GSProbeTap
 		FrameSnapshot s_building;
 		std::shared_ptr<const FrameSnapshot> s_committed;
 
-		bool s_ring_enabled = false;
+		std::atomic<u32> s_latest_non_empty_frame_seq{0};
 		u16 s_ring_capacity = 0;
 		bool s_ring_skip_empty = false;
 		u32 s_ring_dropped_frames = 0;
@@ -118,6 +119,12 @@ namespace GSProbeTap
 		if (!enable)
 		{
 			s_enabled.store(false, std::memory_order_release);
+			s_ring_enabled.store(false, std::memory_order_release);
+			s_ring_capacity = 0;
+			s_ring_skip_empty = false;
+			s_ring_ram_cb = nullptr;
+			s_ring_dropped_frames = 0;
+			s_ring_frames.clear();
 			s_config_state.store(PackConfigState(next_gen, static_cast<u32>(prev_state)), std::memory_order_release);
 			s_committed.reset();
 			return s_frame_seq;
@@ -137,14 +144,14 @@ namespace GSProbeTap
 		s_ring_dropped_frames = 0;
 		if (!enable)
 		{
-			s_ring_enabled = false;
+			s_ring_enabled.store(false, std::memory_order_release);
 			s_ring_capacity = 0;
 			s_ring_skip_empty = false;
 			s_ring_ram_cb = nullptr;
 			return s_frame_seq;
 		}
 		const u16 eff_cap = std::clamp<u16>(capacity ? capacity : 60, 1, 240);
-		s_ring_enabled = true;
+		s_ring_enabled.store(true, std::memory_order_release);
 		s_ring_capacity = eff_cap;
 		s_ring_skip_empty = skip_empty;
 		s_ring_ram_cb = ram_cb;
@@ -315,12 +322,13 @@ namespace GSProbeTap
 			return;
 		}
 
-		if (s_ring_enabled && s_ring_skip_empty && (idle_frame || s_building.total_prims == 0))
+		const bool ring_enabled = s_ring_enabled.load(std::memory_order_relaxed);
+		if (ring_enabled && s_ring_skip_empty && (idle_frame || s_building.total_prims == 0))
 		{
 			reset_building();
 			return;
 		}
-		if (!s_ring_enabled && (idle_frame || s_building.total_prims == 0))
+		if (!ring_enabled && (idle_frame || s_building.total_prims == 0))
 		{
 			reset_building();
 			return;
@@ -332,15 +340,17 @@ namespace GSProbeTap
 		ExtractDisplayInfo(regs, s_building.disp_w, s_building.disp_h, s_building.fb_bp);
 		s_building.gs_vsync_count = gs_vsync_count;
 		s_building.flags = static_cast<u8>((static_cast<u32>(cfg_state) >> 8) & 0xFFu);
-		s_building.frame_seq = ++s_frame_seq;
-		if (s_ring_enabled && s_ring_ram_cb)
+		const u32 committed_seq = ++s_frame_seq;
+		const bool is_non_empty = (!idle_frame && s_building.total_prims > 0);
+		s_building.frame_seq = committed_seq;
+		if (ring_enabled && s_ring_ram_cb)
 			s_ring_ram_cb(s_building.ee_cycle, s_building.ram_blob);
 
 		auto committed = std::make_shared<const FrameSnapshot>(std::move(s_building));
 		s_building = FrameSnapshot{};
 		s_ring_head = 0;
 
-		if (s_ring_enabled)
+		if (ring_enabled)
 		{
 			if (s_ring_frames.size() >= s_ring_capacity)
 			{
@@ -350,6 +360,13 @@ namespace GSProbeTap
 			s_ring_frames.push_back(committed);
 		}
 		s_committed = std::move(committed);
+		if (is_non_empty)
+			s_latest_non_empty_frame_seq.store(committed_seq, std::memory_order_release);
+	}
+
+	u32 GetLatestNonEmptyFrameSeq()
+	{
+		return s_latest_non_empty_frame_seq.load(std::memory_order_acquire);
 	}
 
 	std::shared_ptr<const FrameSnapshot> ReadLatestFrame()

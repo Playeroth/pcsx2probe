@@ -5,9 +5,9 @@
 
 GSRendererNull::GSRendererNull() = default;
 
-void GSRendererNull::VSync(u32 field, bool registers_written, bool idle_frame)
+void GSRendererNull::VSync(u32 field, bool registers_written, bool idle_frame, u32 vsync_frame)
 {
-	GSRenderer::VSync(field, registers_written, idle_frame);
+	GSRenderer::VSync(field, registers_written, idle_frame, vsync_frame);
 
 	m_draw_transfers.clear();
 }

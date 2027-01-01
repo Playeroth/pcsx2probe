@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <span>
+#include <string>
 
 class PadBase;
 
@@ -130,10 +131,10 @@ namespace Pad
 	};
 
 	bool SetProbePadOverride(u8 unifiedSlot, u8 mode, u16 buttons_active_low, u8 rx, u8 ry, u8 lx, u8 ly,
-		u32 start_offset, u32 duration_polls, u32 run_id, ProbePadScheduleResult& out_result);
+		u32 start_offset, u32 duration_polls, u32 run_id, ProbePadScheduleResult& out_result, std::string* out_err = nullptr);
 	bool SetProbePadSchedule(u8 unifiedSlot, u8 mode, u32 tick_ee_addr, u32 run_id,
-		std::span<const ProbePadScheduleSegment> segments, ProbePadTickScheduleResult& out_result);
-	bool ReadProbePadScheduleStatus(u8 unifiedSlot, ProbePadTickScheduleResult& out_result);
+		std::span<const ProbePadScheduleSegment> segments, ProbePadTickScheduleResult& out_result, std::string* out_err = nullptr);
+	bool ReadProbePadScheduleStatus(u8 unifiedSlot, ProbePadTickScheduleResult& out_result, std::string* out_err = nullptr);
 	bool ReadProbePadEvents(u8 unifiedSlot, ProbePadEventsResult& out_result);
 	u64 GetProbePadCompletedPolls(u8 unifiedSlot);
 	void ResetProbePadOverride(u8 unifiedSlot);

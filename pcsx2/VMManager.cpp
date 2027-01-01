@@ -25,6 +25,7 @@
 #include "IopBios.h"
 #include "MTGS.h"
 #include "MTVU.h"
+#include "GS/GSProbeTap.h"
 #include "PINE.h"
 #include "Patch.h"
 #include "PerformanceMetrics.h"
@@ -181,7 +182,10 @@ static bool s_elf_executed = false;
 static std::string s_elf_override;
 static std::string s_game_settings_override;
 static std::string s_input_profile_name;
-static u32 s_frame_advance_count = 0;
+static std::atomic<u32> s_frame_advance_count{0};
+static std::atomic<u64> s_frame_advance_run_id{0};
+static thread_local bool s_in_frame_advance_pause = false;
+static thread_local bool s_in_frame_advance_start = false;
 static bool s_fast_boot_requested = false;
 static bool s_gs_open_on_initialize = false;
 static bool s_thread_affinities_set = false;
@@ -271,6 +275,19 @@ void VMManager::SetState(VMState state)
 	// Some state transitions aren't valid.
 	const VMState old_state = s_state.load(std::memory_order_acquire);
 	pxAssert(state != VMState::Initializing && state != VMState::Shutdown);
+	const bool external_control_change =
+		(state == VMState::Paused && !s_in_frame_advance_pause) ||
+		(state == VMState::Running && !s_in_frame_advance_start) ||
+		state == VMState::Stopping;
+	if (external_control_change)
+	{
+		PINEServer::BumpVmControlGen();
+		if (state == VMState::Paused && PINEServer::IsFrameAdvanceWaitActive())
+		{
+			s_frame_advance_count.store(0, std::memory_order_release);
+			PINEServer::InterruptFrameAdvance("FrameAdvance interrupted by pause.");
+		}
+	}
 	SetTimerResolutionIncreased(state == VMState::Running);
 	s_state.store(state, std::memory_order_release);
 
@@ -2378,8 +2395,34 @@ void VMManager::FrameAdvance(u32 num_frames /*= 1*/)
 		return;
 	}
 
-	s_frame_advance_count = num_frames;
+	if (PINEServer::IsFrameAdvanceWaitActive())
+		PINEServer::InterruptFrameAdvance("FrameAdvance interrupted by host FrameAdvance.");
+	PINEServer::BumpVmControlGen();
+	s_frame_advance_run_id.store(0, std::memory_order_release);
+	s_frame_advance_count.store(num_frames, std::memory_order_release);
 	SetState(VMState::Running);
+}
+
+void VMManager::StartProbeFrameAdvance(u32 num_frames, u64 run_id)
+{
+	s_frame_advance_run_id.store(run_id, std::memory_order_release);
+	s_frame_advance_count.store(num_frames, std::memory_order_release);
+	s_in_frame_advance_start = true;
+	ScopedGuard reset_guard = [] { s_in_frame_advance_start = false; };
+	SetState(VMState::Running);
+}
+
+void VMManager::CancelFrameAdvance(u64 expected_run_id)
+{
+	if (expected_run_id == 0 || s_frame_advance_run_id.load(std::memory_order_acquire) == expected_run_id)
+		s_frame_advance_count.store(0, std::memory_order_release);
+}
+
+void VMManager::PauseForProbeFrameAdvanceCancel()
+{
+	s_in_frame_advance_pause = true;
+	ScopedGuard reset_guard = [] { s_in_frame_advance_pause = false; };
+	SetState(VMState::Paused);
 }
 
 bool VMManager::ChangeDisc(CDVD_SourceType source, std::string path)
@@ -2964,19 +3007,73 @@ void VMManager::Internal::VSyncOnCPUThread()
 
 	// Frame advance must be done *before* pumping messages, because otherwise
 	// we'll immediately reduce the counter we just set.
-	if (s_frame_advance_count > 0)
+	if (PINEServer::IsFrameAdvanceWaitActive())
 	{
-		s_frame_advance_count--;
-		if (s_frame_advance_count == 0)
+		const PINEServer::FrameAdvanceAction action = PINEServer::StepFrameAdvanceOnVSync(PINEServer::GetSessionEpoch());
+		if (action == PINEServer::FrameAdvanceAction::AbortEpochJump)
 		{
-			// auto pause at the end of frame advance
-			SetState(VMState::Paused);
+			s_frame_advance_count.store(0, std::memory_order_release);
+		}
+		else
+		{
+			const u32 cur = s_frame_advance_count.load(std::memory_order_acquire);
+			if (cur > 0)
+				s_frame_advance_count.store(cur - 1, std::memory_order_release);
+		}
+	}
+	else
+	{
+		u32 cur = s_frame_advance_count.load(std::memory_order_acquire);
+		if (cur > 0)
+		{
+			cur--;
+			s_frame_advance_count.store(cur, std::memory_order_release);
+			if (cur == 0)
+			{
+				// auto pause at the end of frame advance
+				s_in_frame_advance_pause = true;
+				ScopedGuard reset_guard = [] { s_in_frame_advance_pause = false; };
+				SetState(VMState::Paused);
+			}
 		}
 	}
 
 	Achievements::FrameUpdate();
 
 	PollDiscordPresence();
+}
+
+void VMManager::Internal::CheckFrameAdvanceAfterVSync()
+{
+	if (!PINEServer::IsFrameAdvanceWaitActive())
+		return;
+
+	if (THREAD_VU1)
+		vu1Thread.WaitVU();
+	if (MTGS::IsOpen())
+		MTGS::WaitGS(false, false, false);
+
+	const bool counter_is_zero = (s_frame_advance_count.load(std::memory_order_acquire) == 0);
+	const PINEServer::FrameAdvanceAction action = PINEServer::CheckFrameAdvancePostVSync(
+		PINEServer::GetSessionEpoch(), GSProbeTap::GetLatestNonEmptyFrameSeq(), counter_is_zero);
+	if (action == PINEServer::FrameAdvanceAction::AbortEpochJump)
+	{
+		s_frame_advance_count.store(0, std::memory_order_release);
+	}
+	else if (action == PINEServer::FrameAdvanceAction::PauseNonEmptyDraw ||
+		action == PINEServer::FrameAdvanceAction::PauseCompleted)
+	{
+		if (action == PINEServer::FrameAdvanceAction::PauseNonEmptyDraw)
+			s_frame_advance_count.store(0, std::memory_order_release);
+		{
+			s_in_frame_advance_pause = true;
+			ScopedGuard reset_guard = [] { s_in_frame_advance_pause = false; };
+			SetState(VMState::Paused);
+		}
+		const u8 stop_reason = (action == PINEServer::FrameAdvanceAction::PauseNonEmptyDraw) ? 1u : 0u;
+		PINEServer::NotifyFrameAdvanceFinished(
+			stop_reason, static_cast<u32>(g_FrameCount), GSProbeTap::GetLatestNonEmptyFrameSeq());
+	}
 }
 
 void VMManager::Internal::PollInputOnCPUThread()

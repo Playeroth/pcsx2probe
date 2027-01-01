@@ -500,6 +500,7 @@ static __fi void VSyncStart(u64 sCycle)
 	if (!EmuConfig.GS.AdvancedFrameDisplay)
 	{
 		gsPostVsyncStart(); // MUST be after framelimit; doing so before causes funk with frame times!
+		VMManager::Internal::CheckFrameAdvanceAfterVSync();
 	}
 
 	// Poll input after MTGS frame push, just in case it has to stall to catch up.
@@ -584,6 +585,13 @@ static __fi void VSyncEnd(u64 sCycle)
 		hwIntcIrq(INTC_VBLANK_E); // HW Irq
 		psxVBlankEnd(); // psxCounters vBlank End
 		rcntEndGate(true, sCycle); // Counters End Gate Code
+	}
+
+	if (EmuConfig.GS.AdvancedFrameDisplay)
+	{
+		VMManager::Internal::CheckFrameAdvanceAfterVSync();
+		if (VMManager::Internal::IsExecutionInterrupted())
+			Cpu->ExitExecution();
 	}
 
 	// This doesn't seem to be needed here.  Games only seem to break with regard to the

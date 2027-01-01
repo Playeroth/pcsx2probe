@@ -247,12 +247,12 @@ class Phase1ProtocolTests(unittest.TestCase):
         self.assertIs(sock, fake_conn)
         conn.assert_called_once_with(("127.0.0.1", 28011), timeout=7.5)
 
-        for op, expected_timeout in ((0x95, 5.0), (0xA8, 8.0), (0xA9, 8.0), (0xAE, 20.0), (0xAF, 20.0)):
+        for op, expected_timeout in ((0x95, 10.0), (0xA8, 8.0), (0xA9, 8.0), (0xAE, 20.0), (0xAF, 20.0), (0xB2, 35.0)):
             sock = FakeSock(struct.pack("<IB", 5, 0), timeout=2.0)
             Probe(sock).call(op)
             self.assertEqual(sock.timeout_history, [2.0, expected_timeout, 2.0])
 
-        # Timeout must still restore even when the server rejects the opcode.
+        # Timeout must still restore before auto-0xAC runs when the server rejects the opcode.
         err_sock = FakeSock(struct.pack("<IB", 5, 0xFF), timeout=2.0)
         with self.assertRaises(PineRejected):
             Probe(err_sock).call(0xAE)
@@ -322,12 +322,12 @@ class Phase1ProtocolTests(unittest.TestCase):
             p.write_ee_code32(0x100000, 0x12345678)
         call.assert_called_once_with(0x90, struct.pack("<2I", 0x100000, 0x12345678))
 
-        with patch.object(p, "call", return_value=struct.pack("<BQQQII", 1, 10, 2, 5, 3, 4)) as call:
+        with patch.object(p, "call", return_value=struct.pack("<BIIIII", 1, 10, 2, 5, 3, 4)) as call:
             st = p.set_pad_schedule(0, 1, 0x200000, 3, [(0, 0xFFFF, 127, 127, 127, 127)])
         call.assert_called_once_with(0x91, struct.pack("<BBIIH", 0, 1, 0x200000, 3, 1) + struct.pack("<IHBBBB", 0, 0xFFFF, 127, 127, 127, 127))
         self.assertEqual(st["run_id"], 3)
 
-        with patch.object(p, "call", return_value=struct.pack("<BQQQII", 1, 10, 2, 5, 3, 4)) as call:
+        with patch.object(p, "call", return_value=struct.pack("<BIIIII", 1, 10, 2, 5, 3, 4)) as call:
             self.assertEqual(p.read_pad_schedule_status(0)["vsync_count"], 4)
         call.assert_called_once_with(0x92, b"\x00")
 
@@ -440,7 +440,7 @@ class Phase1ProtocolTests(unittest.TestCase):
         }
         schema_ops = {int(k, 16): v for k, v in schema["opcodes"].items()}
         self.assertEqual(set(schema_ops.keys()), set(cpp_ops.keys()))
-        self.assertEqual(set(schema_ops.keys()), set(range(0x80, 0xB2)))
+        self.assertEqual(set(schema_ops.keys()), set(range(0x80, 0xB4)))
         for code, name in cpp_ops.items():
             entry = schema_ops[code]
             self.assertEqual(entry["name"], name)
@@ -448,6 +448,12 @@ class Phase1ProtocolTests(unittest.TestCase):
                 helper = entry.get("python_helper")
                 self.assertTrue(helper, f"Missing python_helper for agent opcode 0x{code:02x}")
                 self.assertTrue(callable(getattr(Probe, helper, None)), f"Probe.{helper} missing")
+                self.assertTrue(entry.get("cli_command"), f"Missing cli_command for agent opcode 0x{code:02x}")
+        for required_key in ("record_layouts", "enums"):
+            self.assertIn(required_key, schema)
+            self.assertTrue(schema[required_key])
+        for code in (0x8C, 0x93, 0x94, 0x95, 0xA6, 0xA7, 0x88, 0x9E, 0xAB, 0xB2):
+            self.assertTrue(schema_ops[code].get("notes"), f"Missing notes for 0x{code:02X}")
 
         # Parse ProbeFeatureFlag enum from PINE.h
         flag_block = re.search(r"enum ProbeFeatureFlag\s*:\s*u64\s*\{(.*?)\};", pine_h, re.S)
@@ -508,6 +514,8 @@ class Phase1ProtocolTests(unittest.TestCase):
         # Verify key wire reply format tokens match probe.py's actual unpack structs.
         probe_src = (Path(probe_mod.__file__).resolve()).read_text(encoding="utf-8")
         expected_formats = {
+            0x91: ("set_pad_schedule", "<BIIIII"),
+            0x92: ("read_pad_schedule_status", "<BIIIII"),
             0x94: ("read_gs_prim_frame", "<HIIHHIIIII"),
             0x99: ("capabilities", "<IBBHQQQ"),
             0x9A: ("clock", "<QBBHQIIII"),
@@ -524,6 +532,8 @@ class Phase1ProtocolTests(unittest.TestCase):
             0xAF: ("load_state_sync", "<BBHiQ"),
             0xB0: ("read_memory_bulk", "<BII"),
             0xB1: ("write_memory_bulk", "<BBHII"),
+            0xB2: ("frame_advance", "<BBHIIQ"),
+            0xB3: ("game_info", "<QIIHHHH"),
         }
         for op_code, (method_name, want_fmt) in expected_formats.items():
             reply_spec = schema_ops[op_code]["reply"]
@@ -587,6 +597,182 @@ class Phase1ProtocolTests(unittest.TestCase):
         with patch.object(p, "call", return_value=payload[:-1]):
             with self.assertRaises(ValueError):
                 p.read_gs_prim_ring_frame()
+
+
+class Phase2AProtocolTests(unittest.TestCase):
+    def test_pad_schedule_matches_pad_h_21_bytes(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        pad_h = (repo_root / "pcsx2" / "SIO" / "Pad" / "Pad.h").read_text(encoding="utf-8")
+        m = re.search(r"struct\s+ProbePadTickScheduleResult\s*\{(.*?)\};", pad_h, re.S)
+        self.assertIsNotNone(m)
+        type_map = {"u8": "B", "u16": "H", "u32": "I", "u64": "Q", "s32": "i", "s64": "q"}
+        fields = re.findall(r"\b(u8|u16|u32|u64|s32|s64)\s+\w+\s*;", m.group(1))
+        derived_fmt = "<" + "".join(type_map[t] for t in fields)
+        self.assertEqual(derived_fmt, "<BIIIII")
+        self.assertEqual(struct.calcsize(derived_fmt), 21)
+        schema = probe_mod.load_protocol_schema()
+        self.assertEqual(schema["opcodes"]["0x91"]["reply"].split()[0], derived_fmt)
+        self.assertEqual(schema["opcodes"]["0x92"]["reply"].split()[0], derived_fmt)
+
+    def test_phase2a_opcodes_0xb2_0xb3_roundtrip_and_timeouts(self):
+        p = Probe(None)
+        adv_reply = struct.pack("<BBHIIQ", 1, 0, 3, 42, 17, 9)
+        with patch.object(p, "call", return_value=adv_reply) as call:
+            adv = p.frame_advance(5, stop_on_non_empty_draw=True)
+        call.assert_called_once_with(0xB2, struct.pack("<HBB", 5, 1, 0))
+        self.assertEqual(adv, {
+            "stop_reason": 1,
+            "stop_reason_name": "non_empty_draw",
+            "frames_elapsed": 3,
+            "vsync_frame": 42,
+            "latest_frame_seq": 17,
+            "session_epoch": 9,
+        })
+
+        serial, version, title, elf = b"TEST-00001", b"1.00", b"Sample Title", b"cdrom0:\\BOOT.ELF"
+        gi_reply = struct.pack("<QIIHHHH", 9, 0x11223344, 0x55667788, len(serial), len(version), len(title), len(elf)) + serial + version + title + elf
+        with patch.object(p, "call", return_value=gi_reply) as call:
+            gi = p.game_info()
+        call.assert_called_once_with(0xB3)
+        self.assertEqual(gi, {
+            "session_epoch": 9,
+            "disc_crc": 0x11223344,
+            "current_crc": 0x55667788,
+            "serial": "TEST-00001",
+            "version": "1.00",
+            "title": "Sample Title",
+            "elf_path": "cdrom0:\\BOOT.ELF",
+        })
+        self.assertEqual(probe_mod.SLOW_OPCODE_TIMEOUTS[0x95], 10.0)
+        self.assertEqual(probe_mod.SLOW_OPCODE_TIMEOUTS[0xB2], 35.0)
+
+        # Capabilities decodes all feature flags bits 0..19.
+        caps_payload = struct.pack("<IBBHQQQ", 1, 0x80, 0xB3, 0, (1 << 52) - 1, (1 << 20) - 1, 12)
+        with patch.object(p, "call", return_value=caps_payload):
+            caps = p.capabilities()
+        schema_flags = probe_mod.load_protocol_schema()["feature_flags"]
+        self.assertEqual(len(schema_flags), 20)
+        for flag_name in schema_flags:
+            key = "has_" + flag_name.removeprefix("CAP_").lower()
+            self.assertTrue(caps[key], f"Missing or false capability flag {key}")
+
+    def test_call_auto_attaches_0xac_without_recursion(self):
+        msg = b"mode=1 requires zero duration"
+        err_detail_payload = struct.pack("<HBBQH", 1, 0x8C, 0, 5, len(msg)) + msg
+        # First reply: 0x8C fails; second reply: auto-0xAC succeeds.
+        sock = FakeSock(struct.pack("<IB", 5, 0xFF) + struct.pack("<IB", 5 + len(err_detail_payload), 0) + err_detail_payload, timeout=2.0)
+        p = Probe(sock)
+        with self.assertRaises(PineRejected) as ctx:
+            p.call(0x8C, b"\x00" * 20)
+        self.assertIsNotNone(ctx.exception.error_detail)
+        self.assertEqual(ctx.exception.error_detail["error_name"], "InvalidArg")
+        self.assertIn("mode=1", str(ctx.exception))
+        # Ensure timeout was restored BEFORE the 0xAC follow-up and call_with_error_detail does not re-query.
+        slow_sock = FakeSock(struct.pack("<IB", 5, 0xFF) + struct.pack("<IB", 5 + len(err_detail_payload), 0) + err_detail_payload, timeout=2.0)
+        observed_timeouts = []
+        orig_sendall = slow_sock.sendall
+        def spy_sendall(data):
+            observed_timeouts.append((data[4], slow_sock.timeout))
+            orig_sendall(data)
+        slow_sock.sendall = spy_sendall
+        p2 = Probe(slow_sock)
+        with patch.object(p2, "last_error", wraps=p2.last_error) as le_spy:
+            with self.assertRaises(PineRejected) as ctx2:
+                p2.call_with_error_detail(0xB2, struct.pack("<HBB", 1, 0, 0))
+        self.assertEqual(observed_timeouts[0], (0xB2, 35.0))
+        self.assertEqual(observed_timeouts[1], (0xAC, 2.0))
+        self.assertEqual(le_spy.call_count, 1)
+        self.assertIsNone(ctx2.exception.error_detail)  # failed_opcode was 0x8C != 0xB2
+
+        # 0x99 and 0xAC must NEVER trigger auto-0xAC.
+        for skip_op in (0x99, 0xAC):
+            s = FakeSock(struct.pack("<IB", 5, 0xFF), timeout=2.0)
+            p3 = Probe(s)
+            with patch.object(p3, "last_error") as le:
+                with self.assertRaises(PineRejected):
+                    p3.call_with_error_detail(skip_op)
+                le.assert_not_called()
+
+    def test_decoded_prims_and_event_records_preserve_raw_bytes(self):
+        p = Probe(None)
+        prim_hdr = struct.pack("<IBBH8Q2I", 7, 3, 1, 1, 10, 11, 12, 13, 14, 15, 16, 17, 100, 200)
+        vert = struct.pack("<ffIff4B", 1.5, 2.5, 99, 0.25, 0.75, 10, 20, 30, 40)
+        raw_prim = prim_hdr + vert
+        frame_reply = struct.pack("<HIIHHIIIII", 2, 12, 34, 640, 448, 0, 1, 1, 0, 0) + raw_prim
+        with patch.object(p, "call", return_value=frame_reply):
+            fr = p.read_gs_prim_frame()
+        self.assertEqual(fr["raw_prims"], raw_prim)
+        self.assertEqual(len(fr["prims"]), 1)
+        self.assertEqual(fr["prims"][0]["draw_order"], 7)
+        self.assertEqual(fr["prims"][0]["vertices"][0]["a"], 40)
+
+        w_rec = struct.pack("<3Q5IBBH2I", 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 10, 20)
+        with patch.object(p, "call", return_value=struct.pack("<Q6IBBH", 1, 1, 0, 1, 0, 0, 0, 1, 0, 0) + w_rec):
+            wr = p.read_watch_events()
+        self.assertEqual(wr["raw_events"], w_rec)
+        self.assertEqual(wr["events"][0]["new_val"], 20)
+
+        et_rec = struct.pack("<2Q2IBBH12I", 1, 2, 3, 4, 5, 6, 0, 0x100, 0x200, 0x300, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+        with patch.object(p, "call", return_value=struct.pack("<Q6IBBH", 1, 1, 0, 1, 0, 0, 0, 1, 0, 0) + et_rec):
+            er = p.read_exec_trace()
+        self.assertEqual(er["raw_events"], et_rec)
+        self.assertEqual(er["events"][0]["pc"], 0x100)
+        self.assertEqual(er["events"][0]["f12_bits"], 9)
+
+        hw_rec = struct.pack("<2Q2I4B5I", 1, 2, 3, 4, 5, 4, 3, 0, 0x104, 0x204, 0x304, 11, 22)
+        with patch.object(p, "call", return_value=struct.pack("<Q6IBBH", 1, 1, 0, 1, 0, 0, 0, 1, 0, 0) + hw_rec):
+            hr = p.read_hw_watch_events()
+        self.assertEqual(hr["raw_events"], hw_rec)
+        self.assertEqual(hr["events"][0]["access_addr"], 0x304)
+        self.assertEqual(hr["events"][0]["new_val"], 22)
+
+    def test_mem_read_cli_out_auto_chunks_and_bulk_stays_single_request(self):
+        import tempfile
+        chunk_max = probe_mod.MAX_BULK_READ_BYTES
+        total = chunk_max + 17
+        p = Probe(None)
+        with patch.object(p, "call", return_value=struct.pack("<BII", 0, 0, 4) + b"1234") as call:
+            self.assertEqual(p.read_memory_bulk("ee", 0, 4), b"1234")
+        self.assertEqual(call.call_count, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "dump.bin"
+            calls = []
+            def fake_bulk(dom, addr, sz):
+                calls.append((dom, addr, sz))
+                return b"\xAB" * sz
+            with patch("sys.argv", ["probe.py", "mem-read", "ee", "0x100", str(total), "--out", str(out_path)]), \
+                    patch("probe.open_socket", return_value=MagicMock()), \
+                    patch.object(Probe, "read_memory_bulk", side_effect=fake_bulk), \
+                    patch("builtins.print"):
+                main()
+            self.assertEqual(calls, [("ee", 0x100, chunk_max), ("ee", 0x100 + chunk_max, 17)])
+            self.assertEqual(out_path.stat().st_size, total)
+
+            bad_out = Path(td) / "bad.bin"
+            for bad_size in ("0", "-4"):
+                with patch("sys.argv", ["probe.py", "mem-read", "ee", "0x100", bad_size, "--out", str(bad_out)]), \
+                        patch("probe.open_socket", return_value=MagicMock()), \
+                        self.assertRaises(SystemExit) as sys_ex:
+                    main()
+                self.assertEqual(sys_ex.exception.code, 2)
+                self.assertFalse(bad_out.exists())
+
+    def test_windows_socket_flag_errors_explicitly(self):
+        with patch("probe.os.name", "nt"):
+            with self.assertRaisesRegex(ValueError, "--socket"):
+                probe_mod.open_socket(28011, socket_path="/tmp/pcsx2.sock")
+
+    def test_cli_exposes_all_agent_facing_opcodes(self):
+        schema = probe_mod.load_protocol_schema()
+        parser = probe_mod.build_arg_parser()
+        subparsers_actions = [a for a in parser._actions if a.__class__.__name__ == "_SubParsersAction"]
+        self.assertEqual(len(subparsers_actions), 1)
+        cli_names = set(subparsers_actions[0].choices.keys())
+        for hex_op, entry in schema["opcodes"].items():
+            if entry["agent_facing"]:
+                cmd = entry.get("cli_command")
+                self.assertIn(cmd, cli_names, f"Missing CLI subcommand '{cmd}' for {hex_op} {entry['name']}")
 
 
 if __name__ == "__main__":

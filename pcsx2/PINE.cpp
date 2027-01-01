@@ -73,6 +73,8 @@
 			(a) = -1; \
 		} \
 	} while (0)
+#include <cerrno>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -88,6 +90,8 @@
 			(a) = -1; \
 		} \
 	} while (0)
+#include <cerrno>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -314,6 +318,12 @@ namespace PINEServer
 	static std::mutex s_cleanup_mutex;
 	static std::shared_ptr<DisconnectCleanupRequest> s_pending_cleanup;
 	static std::function<void()> s_cancel_inflight_command;
+
+	static std::mutex s_frame_advance_mutex;
+	static std::shared_ptr<FrameAdvanceWaiter> s_active_frame_advance;
+	static std::atomic<bool> s_frame_advance_active{false};
+	static std::atomic<u64> s_next_frame_advance_id{1};
+	static std::atomic<u64> s_vm_control_gen{0};
 
 	static std::string_view ClampUtf8Bytes(std::string_view text, size_t max_bytes)
 	{
@@ -820,6 +830,8 @@ void PINEServer::NotifyProbeWatchDiscontinuity()
 	ProbeEETrace::NotifyDiscontinuity();
 	GSProbeTap::OnStateDiscontinuity();
 	RefreshOrClearRingRamAfterDiscontinuity();
+	VMManager::CancelFrameAdvance();
+	InterruptFrameAdvance("FrameAdvance interrupted by state discontinuity.", ProbeErrorCode::CorruptOrInvalidState);
 }
 
 void PINEServer::NotifyVMShutdown()
@@ -828,6 +840,8 @@ void PINEServer::NotifyVMShutdown()
 	GSProbeTap::OnStateDiscontinuity();
 	ClearRingRamConfig();
 	Pad::ResetAllProbePadStateOnDiscontinuity();
+	VMManager::CancelFrameAdvance();
+	InterruptFrameAdvance("Virtual machine shut down during FrameAdvance.", ProbeErrorCode::VmNotRunning);
 }
 
 void PINEServer::ResetProbeWatches(bool disarm_all)
@@ -1119,12 +1133,30 @@ namespace PINEServer
 			{
 				const SPU2::ProbeMixerSettings settings = SPU2::GetProbeMixerSettings();
 				if (args.size() != 4 && args.size() != 5)
+				{
+					out_msg = "StartMixTrace requires 4 or 5 argument bytes.";
 					return false;
+				}
 				const u8 expected_input_mask = args.size() == 5 ? args[4] : 3;
-				if (settings.tap != SPU2::ProbeTap::Off || settings.input_mask != expected_input_mask ||
-					settings.voice_mask != SPU2::PROBE_ALL_VOICES || settings.reverb_returns != 3 ||
-					ReadProbeValue<u32>(args) != VMManager::GetCurrentCRC())
+				if (settings.tap != SPU2::ProbeTap::Off)
+				{
+					out_err = ProbeErrorCode::UnsupportedInMode;
+					out_msg = "StartMixTrace requires active SPU2 tap to be Off.";
 					return false;
+				}
+				if (settings.input_mask != expected_input_mask ||
+					settings.voice_mask != SPU2::PROBE_ALL_VOICES || settings.reverb_returns != 3)
+				{
+					out_err = ProbeErrorCode::UnsupportedInMode;
+					out_msg = "StartMixTrace requires default voice mask, reverb returns, and matching input mask.";
+					return false;
+				}
+				if (ReadProbeValue<u32>(args) != VMManager::GetCurrentCRC())
+				{
+					out_err = ProbeErrorCode::CorruptOrInvalidState;
+					out_msg = "StartMixTrace CRC does not match currently running executable.";
+					return false;
+				}
 				AppendProbeValue<u32>(reply, 1); // Mix schema version.
 				AppendProbeValue(reply, SPU2::StartProbeMixTrace());
 				AppendProbeValue(reply, SPU2::GetConsoleSampleRate());
@@ -1169,7 +1201,10 @@ namespace PINEServer
 			case ProbeOpcode::SetPadOverride:
 			{
 				if (args.size() != 20)
+				{
+					out_msg = "SetPadOverride requires 20 argument bytes.";
 					return false;
+				}
 				const u8 port = args[0];
 				const u8 mode = args[1];
 				const u16 buttons_active_low = ReadProbeValue<u16>(args, 2);
@@ -1182,7 +1217,7 @@ namespace PINEServer
 				const u32 run_id = ReadProbeValue<u32>(args, 16);
 				Pad::ProbePadScheduleResult result = {};
 				if (!Pad::SetProbePadOverride(port, mode, buttons_active_low, rx, ry, lx, ly,
-						start_offset, duration_polls, run_id, result))
+						start_offset, duration_polls, run_id, result, &out_msg))
 					return false;
 				AppendProbeValue(reply, result.anchor_poll);
 				AppendProbeValue(reply, result.start_poll);
@@ -1221,13 +1256,22 @@ namespace PINEServer
 			case ProbeOpcode::WriteEECode32:
 			{
 				if (args.size() != 8)
+				{
+					out_msg = "WriteEECode32 requires 8 argument bytes.";
 					return false;
+				}
 				const u32 address = ReadProbeValue<u32>(args);
 				if ((address & 3) != 0)
+				{
+					out_msg = "WriteEECode32 address must be 4-byte aligned.";
 					return false;
+				}
 				const u32 value = ReadProbeValue<u32>(args, 4);
 				if (!vtlb_ramWrite<mem32_t>(address, value))
+				{
+					out_msg = "WriteEECode32 address is not writable EE RAM.";
 					return false;
+				}
 				if (Cpu)
 				{
 					u32 clear_start = 0;
@@ -1240,14 +1284,20 @@ namespace PINEServer
 			case ProbeOpcode::SetPadSchedule:
 			{
 				if (args.size() < 12)
+				{
+					out_msg = "SetPadSchedule requires at least 12 argument bytes.";
 					return false;
+				}
 				const u8 port = args[0];
 				const u8 mode = args[1];
 				const u32 tick_ee_addr = ReadProbeValue<u32>(args, 2);
 				const u32 run_id = ReadProbeValue<u32>(args, 6);
 				const u16 seg_count = ReadProbeValue<u16>(args, 10);
 				if (seg_count > 64 || args.size() != 12 + static_cast<size_t>(seg_count) * 10)
+				{
+					out_msg = "Invalid SetPadSchedule segment count or payload length.";
 					return false;
+				}
 				std::vector<Pad::ProbePadScheduleSegment> segments;
 				segments.reserve(seg_count);
 				for (u16 i = 0; i < seg_count; ++i)
@@ -1263,7 +1313,7 @@ namespace PINEServer
 					});
 				}
 				Pad::ProbePadTickScheduleResult result = {};
-				if (!Pad::SetProbePadSchedule(port, mode, tick_ee_addr, run_id, segments, result))
+				if (!Pad::SetProbePadSchedule(port, mode, tick_ee_addr, run_id, segments, result, &out_msg))
 					return false;
 				AppendProbeValue(reply, result.active);
 				AppendProbeValue(reply, result.anchor_tick);
@@ -1276,9 +1326,12 @@ namespace PINEServer
 			case ProbeOpcode::ReadPadScheduleStatus:
 			{
 				if (args.size() != 1)
+				{
+					out_msg = "ReadPadScheduleStatus requires 1 argument byte.";
 					return false;
+				}
 				Pad::ProbePadTickScheduleResult result = {};
-				if (!Pad::ReadProbePadScheduleStatus(args[0], result))
+				if (!Pad::ReadProbePadScheduleStatus(args[0], result, &out_msg))
 					return false;
 				AppendProbeValue(reply, result.active);
 				AppendProbeValue(reply, result.anchor_tick);
@@ -1291,12 +1344,17 @@ namespace PINEServer
 			case ProbeOpcode::SetGSPrimTap:
 			{
 				if (args.size() != 5)
+				{
+					out_msg = "SetGSPrimTap requires 5 argument bytes.";
 					return false;
+				}
 				const bool enable = (args[0] != 0);
 				const u8 prim_mask = args[1];
 				const u8 flags = args[2];
 				const u16 max_prims = ReadProbeValue<u16>(args, 3);
 				const u32 frame_seq = GSProbeTap::SetConfig(enable, prim_mask, flags, max_prims);
+				if (!enable)
+					ClearRingRamConfig();
 				AppendProbeValue<u8>(reply, enable ? 1 : 0);
 				AppendProbeValue(reply, frame_seq);
 				return true;
@@ -1304,162 +1362,40 @@ namespace PINEServer
 			case ProbeOpcode::ReadGSPrimFrame:
 			{
 				if (!args.empty())
+				{
+					out_msg = "ReadGSPrimFrame takes no arguments.";
 					return false;
-				const std::shared_ptr<const GSProbeTap::FrameSnapshot> snap = GSProbeTap::ReadLatestFrame();
-				const size_t header_pos = reply.size();
-				if (!snap)
-				{
-					AppendProbeValue<u16>(reply, 2);
-					AppendProbeValue<u32>(reply, 0u);
-					AppendProbeValue<u32>(reply, 0u);
-					AppendProbeValue<u16>(reply, 0u);
-					AppendProbeValue<u16>(reply, 0u);
-					AppendProbeValue<u32>(reply, 0u);
-					AppendProbeValue<u32>(reply, 0u);
-					AppendProbeValue<u32>(reply, 0u);
-					AppendProbeValue<u32>(reply, 0u);
-					AppendProbeValue<u32>(reply, 0u);
-					return true;
 				}
-				AppendProbeValue<u16>(reply, 2);
-				AppendProbeValue(reply, snap->frame_seq);
-				AppendProbeValue(reply, snap->gs_vsync_count);
-				AppendProbeValue(reply, snap->disp_w);
-				AppendProbeValue(reply, snap->disp_h);
-				AppendProbeValue(reply, snap->fb_bp);
-				AppendProbeValue(reply, snap->total_prims);
-				AppendProbeValue<u32>(reply, 0); // returned_prims (patched below)
-				AppendProbeValue(reply, snap->dropped_prims);
-				AppendProbeValue(reply, snap->head_evicted_prims);
-
-				u32 returned_prims = 0;
-				u32 dropped_prims = snap->dropped_prims;
-				u32 head_evicted_prims = snap->head_evicted_prims;
-				const size_t budget = MAX_IPC_RETURN_SIZE - 1024;
-				const bool keep_tail = (snap->flags & GSProbeTap::FLAG_KEEP_TAIL) != 0;
-				size_t start_idx = 0;
-				if (keep_tail)
-				{
-					const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
-					size_t used = 0;
-					start_idx = snap->prims.size();
-					for (size_t i = snap->prims.size(); i > 0; --i)
-					{
-						const GSProbeTap::PrimRecord& rec = snap->prims[i - 1];
-						if (rec.vertices.size() > 65535)
-						{
-							start_idx = i - 1;
-							continue;
-						}
-						const size_t rec_bytes = 80 + rec.vertices.size() * 24;
-						if (used + rec_bytes > avail)
-							break;
-						used += rec_bytes;
-						start_idx = i - 1;
-					}
-					head_evicted_prims += static_cast<u32>(start_idx);
-					reply.reserve(reply.size() + used);
-				}
-				else
-				{
-					const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
-					size_t est = 0;
-					for (size_t i = 0; i < snap->prims.size() && est < avail; ++i)
-					{
-						const size_t vs = snap->prims[i].vertices.size();
-						if (vs <= 65535)
-							est += 80 + vs * 24;
-					}
-					reply.reserve(reply.size() + std::min(est, avail));
-				}
-
-				for (size_t i = start_idx; i < snap->prims.size(); ++i)
-				{
-					const GSProbeTap::PrimRecord& rec = snap->prims[i];
-					if (rec.vertices.size() > 65535)
-					{
-						dropped_prims++;
-						continue;
-					}
-					const size_t rec_bytes = 80 + rec.vertices.size() * 24;
-					if (reply.size() + rec_bytes > budget)
-					{
-						dropped_prims += static_cast<u32>(snap->prims.size() - i);
-						break;
-					}
-					AppendProbeValue(reply, rec.draw_order);
-					AppendProbeValue(reply, rec.prim_type);
-					AppendProbeValue(reply, rec.prim_flags);
-					AppendProbeValue<u16>(reply, static_cast<u16>(rec.vertices.size()));
-					AppendProbeValue(reply, rec.tex0);
-					AppendProbeValue(reply, rec.clamp);
-					AppendProbeValue(reply, rec.alpha);
-					AppendProbeValue(reply, rec.test);
-					AppendProbeValue(reply, rec.frame);
-					AppendProbeValue(reply, rec.zbuf);
-					AppendProbeValue(reply, rec.scissor);
-					AppendProbeValue(reply, rec.tex1);
-					AppendProbeValue(reply, rec.xyoffset_x);
-					AppendProbeValue(reply, rec.xyoffset_y);
-					for (const GSProbeTap::Vertex& v : rec.vertices)
-					{
-						AppendProbeValue(reply, v.x);
-						AppendProbeValue(reply, v.y);
-						AppendProbeValue(reply, v.z);
-						AppendProbeValue(reply, v.u);
-						AppendProbeValue(reply, v.v);
-						AppendProbeValue(reply, v.r);
-						AppendProbeValue(reply, v.g);
-						AppendProbeValue(reply, v.b);
-						AppendProbeValue(reply, v.a);
-					}
-					returned_prims++;
-				}
-				std::memcpy(reply.data() + header_pos + 22, &returned_prims, sizeof(u32));
-				std::memcpy(reply.data() + header_pos + 26, &dropped_prims, sizeof(u32));
-				std::memcpy(reply.data() + header_pos + 30, &head_evicted_prims, sizeof(u32));
-				return true;
+				return BuildGSPrimFrameReply(reply, out_err, out_msg);
 			}
 			case ProbeOpcode::CaptureGSFrame:
 			{
-				if (args.size() != 5)
-					return false;
-				const u16 req_w = ReadProbeValue<u16>(args, 0);
-				const u16 req_h = ReadProbeValue<u16>(args, 2);
-				const u8 flags = args[4];
-				const bool apply_aspect = (flags & 0x01) != 0;
-				const bool crop_borders = (flags & 0x02) != 0;
-
-				u32 out_w = 0;
-				u32 out_h = 0;
-				std::vector<u32> pixels;
-				if (!MTGS::SaveMemorySnapshot(req_w, req_h, apply_aspect, crop_borders, &out_w, &out_h, &pixels) ||
-					out_w == 0 || out_h == 0 || pixels.empty())
-					return false;
-
-				RGBA8Image img(out_w, out_h, std::move(pixels));
-				std::optional<std::vector<u8>> png = img.SaveToBuffer("frame.png");
-				if (!png.has_value() || png->empty())
-					return false;
-				if (reply.size() + 8 + png->size() > MAX_IPC_RETURN_SIZE - 64)
-					return false;
-
-				AppendProbeValue<u16>(reply, static_cast<u16>(out_w));
-				AppendProbeValue<u16>(reply, static_cast<u16>(out_h));
-				AppendProbeValue<u32>(reply, static_cast<u32>(png->size()));
-				const size_t pos = reply.size();
-				reply.resize(pos + png->size());
-				std::memcpy(reply.data() + pos, png->data(), png->size());
-				return true;
+				out_err = ProbeErrorCode::InternalError;
+				out_msg = "CaptureGSFrame must be dispatched via ParseProbeCommand.";
+				return false;
 			}
 			case ProbeOpcode::SetPaused:
 			{
-				if (args.size() != 1 || !VMManager::HasValidVM())
+				if (args.size() != 1)
+				{
+					out_msg = "SetPaused requires 1 argument byte.";
 					return false;
+				}
+				if (!VMManager::HasValidVM())
+				{
+					out_err = ProbeErrorCode::VmNotRunning;
+					out_msg = "Virtual machine is not running.";
+					return false;
+				}
 				const bool want_paused = (args[0] != 0);
 				const VMState before = VMManager::GetState();
 				if (before != VMState::Running && before != VMState::Paused)
+				{
+					out_err = ProbeErrorCode::UnsupportedInMode;
+					out_msg = "VM is not in a pauseable state.";
 					return false;
+				}
+				BumpVmControlGen();
 				const bool was_paused = (before == VMState::Paused);
 				if (was_paused != want_paused)
 					VMManager::SetPaused(want_paused);
@@ -1501,11 +1437,17 @@ namespace PINEServer
 			case ProbeOpcode::SetMemoryWatch:
 			{
 				if (args.size() != 24)
+				{
+					out_msg = "SetMemoryWatch requires 24 argument bytes.";
 					return false;
+				}
 				const u8 slot_id = args[0];
 				const u8 action = args[1];
 				if (slot_id >= kMaxWatchSlots || action > 1)
+				{
+					out_msg = "Invalid SetMemoryWatch slot_id or action.";
 					return false;
+				}
 
 				const std::lock_guard lock(s_watch_mutex);
 				ProbeWatchSlot& slot = s_watch_state.slots[slot_id];
@@ -1538,25 +1480,43 @@ namespace PINEServer
 
 				u32 offset = 0;
 				if (!ValidateWatchAddress(domain, address, width, offset))
+				{
+					out_msg = "Invalid SetMemoryWatch domain, address, or width.";
 					return false;
+				}
 				if (condition > 4 || post_trigger_events >= kWatchRingCapacity)
+				{
+					out_msg = "Invalid SetMemoryWatch condition or post_trigger_events.";
 					return false;
+				}
 				if ((sample_mask & ~0x03u) != 0 || (flags & ~kWatchFlagTrigger) != 0)
+				{
+					out_msg = "Invalid SetMemoryWatch sample_mask or flags.";
 					return false;
+				}
 				if (sample_mask == 0)
 					sample_mask = 0x01;
 
 				const u32 width_mask = (width == 1) ? 0xFFu : (width == 2) ? 0xFFFFu : 0xFFFFFFFFu;
 				const u32 eff_mask = (compare_mask == 0) ? width_mask : (compare_mask & width_mask);
 				if (compare_mask != 0 && eff_mask == 0)
+				{
+					out_msg = "SetMemoryWatch compare_mask is zero after width masking.";
 					return false;
+				}
 				const u32 masked_cmp = compare_value & eff_mask;
 				if ((condition == 3 || condition == 4) && masked_cmp == 0)
+				{
+					out_msg = "SetMemoryWatch bit condition requires nonzero masked compare_value.";
 					return false;
+				}
 
 				u32 initial_val = 0;
 				if (!ReadWatchMemory(domain, offset, width, initial_val))
+				{
+					out_msg = "Failed to read initial value for SetMemoryWatch.";
 					return false;
+				}
 
 				const bool was_active = slot.active;
 				slot.active = true;
@@ -1728,7 +1688,10 @@ namespace PINEServer
 			case ProbeOpcode::SetExecTap:
 			{
 				if (args.size() != 12)
+				{
+					out_msg = "SetExecTap requires 12 argument bytes.";
 					return false;
+				}
 				const u8 slot_id = args[0];
 				const u8 action = args[1];
 				const u16 flags = ReadProbeValue<u16>(args, 2);
@@ -1737,7 +1700,10 @@ namespace PINEServer
 				u8 active_count = 0;
 				u32 ring_cap = 0;
 				if (!ProbeEETrace::SetExecTap(slot_id, action, flags, pc_addr, max_hits, active_count, ring_cap))
+				{
+					out_msg = "Invalid SetExecTap parameters.";
 					return false;
+				}
 				AppendProbeValue<u8>(reply, slot_id);
 				AppendProbeValue<u8>(reply, active_count);
 				AppendProbeValue<u16>(reply, 0);
@@ -1757,7 +1723,7 @@ namespace PINEServer
 				std::vector<ProbeEETrace::ExecTapEvent> events;
 				if (!ProbeEETrace::ReadExecTrace(max_events, flags, hdr, events))
 					return false;
-				reply.reserve(reply.size() + 32 + events.size() * 72);
+				reply.reserve(reply.size() + 32 + events.size() * 76);
 				AppendProbeValue<u64>(reply, hdr.session_epoch);
 				AppendProbeValue<u32>(reply, hdr.returned);
 				AppendProbeValue<u32>(reply, hdr.remaining);
@@ -1807,7 +1773,10 @@ namespace PINEServer
 			case ProbeOpcode::SetHwWatchpoint:
 			{
 				if (args.size() != 16)
+				{
+					out_msg = "SetHwWatchpoint requires 16 argument bytes.";
 					return false;
+				}
 				const u8 slot_id = args[0];
 				const u8 action = args[1];
 				const u8 cond_mask = args[2];
@@ -1818,7 +1787,10 @@ namespace PINEServer
 				u8 active_count = 0;
 				u32 ring_cap = 0;
 				if (!ProbeEETrace::SetHwWatchpoint(slot_id, action, cond_mask, flags, start_addr, end_addr, max_hits, active_count, ring_cap))
+				{
+					out_msg = "Invalid SetHwWatchpoint parameters.";
 					return false;
+				}
 				AppendProbeValue<u8>(reply, slot_id);
 				AppendProbeValue<u8>(reply, active_count);
 				AppendProbeValue<u16>(reply, 0);
@@ -1838,7 +1810,7 @@ namespace PINEServer
 				std::vector<ProbeEETrace::HwWatchEvent> events;
 				if (!ProbeEETrace::ReadHwWatchEvents(max_events, flags, hdr, events))
 					return false;
-				reply.reserve(reply.size() + 32 + events.size() * 44);
+				reply.reserve(reply.size() + 32 + events.size() * 48);
 				AppendProbeValue<u64>(reply, hdr.session_epoch);
 				AppendProbeValue<u32>(reply, hdr.returned);
 				AppendProbeValue<u32>(reply, hdr.remaining);
@@ -1882,15 +1854,24 @@ namespace PINEServer
 			case ProbeOpcode::SetGSPrimRing:
 			{
 				if (args.size() < 5)
+				{
+					out_msg = "SetGSPrimRing requires at least 5 argument bytes.";
 					return false;
+				}
 				const bool enable = (args[0] != 0);
 				const u16 capacity = ReadProbeValue<u16>(args, 1);
 				const bool skip_empty = (args[3] != 0);
 				const u8 range_count = args[4];
 				if (range_count > kMaxRingRamRanges)
+				{
+					out_msg = "SetGSPrimRing range_count exceeds maximum.";
 					return false;
+				}
 				if (args.size() != static_cast<size_t>(5 + range_count * 6))
+				{
+					out_msg = "SetGSPrimRing payload length does not match range_count.";
 					return false;
+				}
 
 				std::vector<RingRamRange> ranges;
 				u16 total_bytes = 0;
@@ -1901,7 +1882,10 @@ namespace PINEServer
 					const u32 addr = ReadProbeValue<u32>(args, off);
 					const u16 sz = ReadProbeValue<u16>(args, off + 4);
 					if (static_cast<u32>(total_bytes) + sz > kMaxRingRamTotalBytes)
+					{
+						out_msg = "SetGSPrimRing total RAM range bytes exceed maximum.";
 						return false;
+					}
 					total_bytes += sz;
 					ranges.push_back(RingRamRange{addr, sz});
 				}
@@ -1918,10 +1902,16 @@ namespace PINEServer
 				}
 
 				if (capacity == 0 || capacity > 240)
+				{
+					out_msg = "SetGSPrimRing capacity must be in 1..240.";
 					return false;
+				}
 
 				if (!ConfigureRingRam(ranges, true))
+				{
+					out_msg = "Invalid SetGSPrimRing RAM range address or size.";
 					return false;
+				}
 
 				const u32 frame_seq = GSProbeTap::SetRingConfig(true, capacity, skip_empty, &SnapshotLatestRingRam);
 				AppendProbeValue<u8>(reply, 1);
@@ -1933,121 +1923,11 @@ namespace PINEServer
 			case ProbeOpcode::ReadGSPrimRingFrame:
 			{
 				if (!args.empty())
-					return false;
-				GSProbeTap::RingPopResult popped = GSProbeTap::PopRingFrame();
-				const GSProbeTap::FrameSnapshot* snap = (popped.has_frame && popped.frame) ? popped.frame.get() : nullptr;
-				const size_t header_pos = reply.size();
-				AppendProbeValue<u16>(reply, 2);
-				AppendProbeValue(reply, snap ? snap->frame_seq : 0u);
-				AppendProbeValue(reply, snap ? snap->gs_vsync_count : 0u);
-				AppendProbeValue(reply, snap ? snap->disp_w : static_cast<u16>(0));
-				AppendProbeValue(reply, snap ? snap->disp_h : static_cast<u16>(0));
-				AppendProbeValue(reply, snap ? snap->fb_bp : 0u);
-				AppendProbeValue(reply, snap ? snap->total_prims : 0u);
-				AppendProbeValue<u32>(reply, 0); // returned_prims (patched below)
-				AppendProbeValue(reply, snap ? snap->dropped_prims : 0u);
-				AppendProbeValue(reply, snap ? snap->head_evicted_prims : 0u);
-
-				u32 returned_prims = 0;
-				u32 dropped_prims = snap ? snap->dropped_prims : 0u;
-				u32 head_evicted_prims = snap ? snap->head_evicted_prims : 0u;
-				const size_t ram_len = (snap && snap->ram_blob.size() <= 65535) ? snap->ram_blob.size() : 0u;
-				const size_t trailer_bytes = 4 + 4 + 8 + 2 + ram_len;
-				const size_t budget = (MAX_IPC_RETURN_SIZE > 1024 + trailer_bytes) ? (MAX_IPC_RETURN_SIZE - 1024 - trailer_bytes) : 0u;
-
-				if (snap)
 				{
-					const bool keep_tail = (snap->flags & GSProbeTap::FLAG_KEEP_TAIL) != 0;
-					size_t start_idx = 0;
-					if (keep_tail)
-					{
-						const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
-						size_t used = 0;
-						start_idx = snap->prims.size();
-						for (size_t i = snap->prims.size(); i > 0; --i)
-						{
-							const GSProbeTap::PrimRecord& rec = snap->prims[i - 1];
-							if (rec.vertices.size() > 65535)
-							{
-								start_idx = i - 1;
-								continue;
-							}
-							const size_t rec_bytes = 80 + rec.vertices.size() * 24;
-							if (used + rec_bytes > avail)
-								break;
-							used += rec_bytes;
-							start_idx = i - 1;
-						}
-						head_evicted_prims += static_cast<u32>(start_idx);
-						reply.reserve(reply.size() + used + trailer_bytes);
-					}
-					else
-					{
-						const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
-						size_t est = 0;
-						for (size_t i = 0; i < snap->prims.size() && est < avail; ++i)
-						{
-							const size_t vs = snap->prims[i].vertices.size();
-							if (vs <= 65535)
-								est += 80 + vs * 24;
-						}
-						reply.reserve(reply.size() + std::min(est, avail) + trailer_bytes);
-					}
-
-					for (size_t i = start_idx; i < snap->prims.size(); ++i)
-					{
-						const GSProbeTap::PrimRecord& rec = snap->prims[i];
-						if (rec.vertices.size() > 65535)
-						{
-							dropped_prims++;
-							continue;
-						}
-						const size_t rec_bytes = 80 + rec.vertices.size() * 24;
-						if (reply.size() + rec_bytes > budget)
-						{
-							dropped_prims += static_cast<u32>(snap->prims.size() - i);
-							break;
-						}
-						AppendProbeValue(reply, rec.draw_order);
-						AppendProbeValue(reply, rec.prim_type);
-						AppendProbeValue(reply, rec.prim_flags);
-						AppendProbeValue<u16>(reply, static_cast<u16>(rec.vertices.size()));
-						AppendProbeValue(reply, rec.tex0);
-						AppendProbeValue(reply, rec.clamp);
-						AppendProbeValue(reply, rec.alpha);
-						AppendProbeValue(reply, rec.test);
-						AppendProbeValue(reply, rec.frame);
-						AppendProbeValue(reply, rec.zbuf);
-						AppendProbeValue(reply, rec.scissor);
-						AppendProbeValue(reply, rec.tex1);
-						AppendProbeValue(reply, rec.xyoffset_x);
-						AppendProbeValue(reply, rec.xyoffset_y);
-						for (const GSProbeTap::Vertex& v : rec.vertices)
-						{
-							AppendProbeValue(reply, v.x);
-							AppendProbeValue(reply, v.y);
-							AppendProbeValue(reply, v.z);
-							AppendProbeValue(reply, v.u);
-							AppendProbeValue(reply, v.v);
-							AppendProbeValue(reply, v.r);
-							AppendProbeValue(reply, v.g);
-							AppendProbeValue(reply, v.b);
-							AppendProbeValue(reply, v.a);
-						}
-						returned_prims++;
-					}
+					out_msg = "ReadGSPrimRingFrame takes no arguments.";
+					return false;
 				}
-				std::memcpy(reply.data() + header_pos + 22, &returned_prims, sizeof(u32));
-				std::memcpy(reply.data() + header_pos + 26, &dropped_prims, sizeof(u32));
-				std::memcpy(reply.data() + header_pos + 30, &head_evicted_prims, sizeof(u32));
-
-				AppendProbeValue(reply, popped.buffered_remaining);
-				AppendProbeValue(reply, popped.ring_dropped_frames);
-				AppendProbeValue<u64>(reply, snap ? snap->ee_cycle : 0ULL);
-				AppendProbeValue<u16>(reply, static_cast<u16>(ram_len));
-				if (snap && ram_len > 0)
-					reply.insert(reply.end(), snap->ram_blob.begin(), snap->ram_blob.begin() + static_cast<ptrdiff_t>(ram_len));
-				return true;
+				return BuildGSPrimRingFrameReply(reply, out_err, out_msg);
 			}
 			case ProbeOpcode::SaveRamSnapshot:
 			{
@@ -2298,11 +2178,25 @@ namespace PINEServer
 					out_msg = load_err.IsValid() ? std::string(load_err.GetDescription()) : "Failed to load savestate.";
 					return false;
 				}
+				BumpVmControlGen();
 				AppendProbeValue<u8>(reply, params.target_kind);
 				AppendProbeValue<u8>(reply, params.backup ? 1u : 0u);
 				AppendProbeValue<u16>(reply, 0);
 				AppendProbeValue<s32>(reply, params.target_kind == 0 ? params.slot : -1);
 				AppendProbeValue<u64>(reply, GetSessionEpoch());
+				out_err = ProbeErrorCode::None;
+				return true;
+			}
+			case ProbeOpcode::GetGameInfo:
+			{
+				if (!args.empty())
+				{
+					out_msg = "GetGameInfo takes no arguments.";
+					return false;
+				}
+				BuildGameInfoPayload(GetSessionEpoch(), VMManager::GetDiscCRC(), VMManager::GetCurrentCRC(),
+					VMManager::GetDiscSerial(), VMManager::GetDiscVersion(), VMManager::GetTitle(true),
+					VMManager::GetCurrentELF(), reply);
 				out_err = ProbeErrorCode::None;
 				return true;
 			}
@@ -2701,7 +2595,7 @@ namespace PINEServer
 	bool IsProbeOpcode(u8 opcode)
 	{
 		return opcode >= static_cast<u8>(ProbeOpcode::ReadIOP32) &&
-			opcode <= static_cast<u8>(ProbeOpcode::WriteMemoryBulk);
+			opcode <= static_cast<u8>(ProbeOpcode::GetGameInfo);
 	}
 
 	bool IsReadOnlyProbeOpcode(ProbeOpcode op)
@@ -2720,6 +2614,7 @@ namespace PINEServer
 			case ProbeOpcode::ReadSPU2ProbeStatus:
 			case ProbeOpcode::GetLastProbeError:
 			case ProbeOpcode::ReadMemoryBulk:
+			case ProbeOpcode::GetGameInfo:
 				return true;
 			default:
 				return false;
@@ -2858,14 +2753,15 @@ namespace PINEServer
 	{
 		constexpr u32 kProtocolVersion = 1;
 		constexpr u8 kMinOpcode = static_cast<u8>(ProbeOpcode::ReadIOP32);
-		constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::WriteMemoryBulk);
+		constexpr u8 kMaxOpcode = static_cast<u8>(ProbeOpcode::GetGameInfo);
 		constexpr u64 kOpcodeMask = (1ULL << (kMaxOpcode - kMinOpcode + 1)) - 1ULL;
 		constexpr u64 kFeatureFlags =
 			CAP_SPU2_TAP | CAP_GS_TAP | CAP_PAD_SCHEDULE |
 			CAP_OVERLAY_CONTROLS | CAP_SET_PAUSED | CAP_COMMON_CLOCK | CAP_MEMORY_WATCH |
 			CAP_VOICE_EVENTS_CURSOR | CAP_MIX_TRACE_EPOCH | CAP_EXEC_TAP | CAP_HW_WATCHPOINT |
 			CAP_GS_PRIM_RING | CAP_RAM_SNAPSHOT | CAP_SPU2_PROBE_STATUS |
-			CAP_LAST_ERROR | CAP_SPEED_CONTROL | CAP_SYNC_SAVESTATE | CAP_BULK_MEMORY;
+			CAP_LAST_ERROR | CAP_SPEED_CONTROL | CAP_SYNC_SAVESTATE | CAP_BULK_MEMORY |
+			CAP_FRAME_ADVANCE | CAP_GAME_INFO;
 		AppendProbeValue<u32>(reply, kProtocolVersion);
 		AppendProbeValue<u8>(reply, kMinOpcode);
 		AppendProbeValue<u8>(reply, kMaxOpcode);
@@ -2873,6 +2769,463 @@ namespace PINEServer
 		AppendProbeValue<u64>(reply, kOpcodeMask);
 		AppendProbeValue<u64>(reply, kFeatureFlags);
 		AppendProbeValue<u64>(reply, GetSessionEpoch());
+	}
+
+	static void AppendGSPrimSnapshotBody(
+		std::vector<u8>& reply, const GSProbeTap::FrameSnapshot* snap, size_t trailer_bytes)
+	{
+		const size_t header_pos = reply.size();
+		AppendProbeValue<u16>(reply, 2);
+		AppendProbeValue(reply, snap ? snap->frame_seq : 0u);
+		AppendProbeValue(reply, snap ? snap->gs_vsync_count : 0u);
+		AppendProbeValue(reply, snap ? snap->disp_w : static_cast<u16>(0));
+		AppendProbeValue(reply, snap ? snap->disp_h : static_cast<u16>(0));
+		AppendProbeValue(reply, snap ? snap->fb_bp : 0u);
+		AppendProbeValue(reply, snap ? snap->total_prims : 0u);
+		AppendProbeValue<u32>(reply, 0); // returned_prims (patched below)
+		AppendProbeValue(reply, snap ? snap->dropped_prims : 0u);
+		AppendProbeValue(reply, snap ? snap->head_evicted_prims : 0u);
+
+		u32 returned_prims = 0;
+		u32 dropped_prims = snap ? snap->dropped_prims : 0u;
+		u32 head_evicted_prims = snap ? snap->head_evicted_prims : 0u;
+		const size_t budget = (MAX_IPC_RETURN_SIZE > 1024 + trailer_bytes) ? (MAX_IPC_RETURN_SIZE - 1024 - trailer_bytes) : 0u;
+
+		if (snap)
+		{
+			const bool keep_tail = (snap->flags & GSProbeTap::FLAG_KEEP_TAIL) != 0;
+			size_t start_idx = 0;
+			if (keep_tail)
+			{
+				const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
+				size_t used = 0;
+				start_idx = snap->prims.size();
+				for (size_t i = snap->prims.size(); i > 0; --i)
+				{
+					const GSProbeTap::PrimRecord& rec = snap->prims[i - 1];
+					if (rec.vertices.size() > 65535)
+					{
+						start_idx = i - 1;
+						continue;
+					}
+					const size_t rec_bytes = 80 + rec.vertices.size() * 24;
+					if (used + rec_bytes > avail)
+						break;
+					used += rec_bytes;
+					start_idx = i - 1;
+				}
+				head_evicted_prims += static_cast<u32>(start_idx);
+				reply.reserve(reply.size() + used + trailer_bytes);
+			}
+			else
+			{
+				const size_t avail = (budget > reply.size()) ? (budget - reply.size()) : 0;
+				size_t est = 0;
+				for (size_t i = 0; i < snap->prims.size() && est < avail; ++i)
+				{
+					const size_t vs = snap->prims[i].vertices.size();
+					if (vs <= 65535)
+						est += 80 + vs * 24;
+				}
+				reply.reserve(reply.size() + std::min(est, avail) + trailer_bytes);
+			}
+
+			for (size_t i = start_idx; i < snap->prims.size(); ++i)
+			{
+				const GSProbeTap::PrimRecord& rec = snap->prims[i];
+				if (rec.vertices.size() > 65535)
+				{
+					dropped_prims++;
+					continue;
+				}
+				const size_t rec_bytes = 80 + rec.vertices.size() * 24;
+				if (reply.size() + rec_bytes > budget)
+				{
+					dropped_prims += static_cast<u32>(snap->prims.size() - i);
+					break;
+				}
+				AppendProbeValue(reply, rec.draw_order);
+				AppendProbeValue(reply, rec.prim_type);
+				AppendProbeValue(reply, rec.prim_flags);
+				AppendProbeValue<u16>(reply, static_cast<u16>(rec.vertices.size()));
+				AppendProbeValue(reply, rec.tex0);
+				AppendProbeValue(reply, rec.clamp);
+				AppendProbeValue(reply, rec.alpha);
+				AppendProbeValue(reply, rec.test);
+				AppendProbeValue(reply, rec.frame);
+				AppendProbeValue(reply, rec.zbuf);
+				AppendProbeValue(reply, rec.scissor);
+				AppendProbeValue(reply, rec.tex1);
+				AppendProbeValue(reply, rec.xyoffset_x);
+				AppendProbeValue(reply, rec.xyoffset_y);
+				for (const GSProbeTap::Vertex& v : rec.vertices)
+				{
+					AppendProbeValue(reply, v.x);
+					AppendProbeValue(reply, v.y);
+					AppendProbeValue(reply, v.z);
+					AppendProbeValue(reply, v.u);
+					AppendProbeValue(reply, v.v);
+					AppendProbeValue(reply, v.r);
+					AppendProbeValue(reply, v.g);
+					AppendProbeValue(reply, v.b);
+					AppendProbeValue(reply, v.a);
+				}
+				returned_prims++;
+			}
+		}
+		std::memcpy(reply.data() + header_pos + 22, &returned_prims, sizeof(u32));
+		std::memcpy(reply.data() + header_pos + 26, &dropped_prims, sizeof(u32));
+		std::memcpy(reply.data() + header_pos + 30, &head_evicted_prims, sizeof(u32));
+	}
+
+	bool BuildGSPrimFrameReply(std::vector<u8>& reply, ProbeErrorCode& out_err, std::string& out_msg)
+	{
+		if (!GSProbeTap::IsEnabled())
+		{
+			out_err = ProbeErrorCode::UnsupportedInMode;
+			out_msg = "GS primitive tap (0x93) is disabled.";
+			return false;
+		}
+		const std::shared_ptr<const GSProbeTap::FrameSnapshot> snap = GSProbeTap::ReadLatestFrame();
+		AppendGSPrimSnapshotBody(reply, snap.get(), 0u);
+		return true;
+	}
+
+	bool BuildGSPrimRingFrameReply(std::vector<u8>& reply, ProbeErrorCode& out_err, std::string& out_msg)
+	{
+		if (!GSProbeTap::IsRingEnabled())
+		{
+			out_err = ProbeErrorCode::UnsupportedInMode;
+			out_msg = "GS primitive ring (0xA6) is disabled.";
+			return false;
+		}
+		GSProbeTap::RingPopResult popped = GSProbeTap::PopRingFrame();
+		const GSProbeTap::FrameSnapshot* snap = (popped.has_frame && popped.frame) ? popped.frame.get() : nullptr;
+		const size_t ram_len = (snap && snap->ram_blob.size() <= 65535) ? snap->ram_blob.size() : 0u;
+		const size_t trailer_bytes = 4 + 4 + 8 + 2 + ram_len;
+		AppendGSPrimSnapshotBody(reply, snap, trailer_bytes);
+		AppendProbeValue(reply, popped.buffered_remaining);
+		AppendProbeValue(reply, popped.ring_dropped_frames);
+		AppendProbeValue<u64>(reply, snap ? snap->ee_cycle : 0ULL);
+		AppendProbeValue<u16>(reply, static_cast<u16>(ram_len));
+		if (snap && ram_len > 0)
+			reply.insert(reply.end(), snap->ram_blob.begin(), snap->ram_blob.begin() + static_cast<ptrdiff_t>(ram_len));
+		return true;
+	}
+
+	bool EncodeCaptureGSFrameReply(bool snap_ok, bool no_frame, u32 out_w, u32 out_h, std::vector<u32> pixels,
+		size_t max_reply_bytes, std::vector<u8>& reply, ProbeErrorCode& out_err, std::string& out_msg)
+	{
+		out_err = ProbeErrorCode::None;
+		out_msg.clear();
+		if (no_frame)
+		{
+			out_err = ProbeErrorCode::CorruptOrInvalidState;
+			out_msg = "No GS frame rendered yet.";
+			return false;
+		}
+		if (!snap_ok || out_w == 0 || out_h == 0 || pixels.empty())
+		{
+			out_err = ProbeErrorCode::InternalError;
+			out_msg = "Failed to capture GS frame snapshot.";
+			return false;
+		}
+		if (out_w > 65535u || out_h > 65535u)
+		{
+			out_err = ProbeErrorCode::TooLarge;
+			out_msg = "Captured GS frame dimensions exceed u16 wire limit.";
+			return false;
+		}
+		RGBA8Image img(out_w, out_h, std::move(pixels));
+		std::optional<std::vector<u8>> png = img.SaveToBuffer("frame.png");
+		if (!png.has_value() || png->empty())
+		{
+			out_err = ProbeErrorCode::InternalError;
+			out_msg = "Failed to encode captured GS frame as PNG.";
+			return false;
+		}
+		if (reply.size() + 8 + png->size() > max_reply_bytes)
+		{
+			out_err = ProbeErrorCode::TooLarge;
+			out_msg = "Encoded GS frame PNG exceeds maximum IPC reply size.";
+			return false;
+		}
+		AppendProbeValue<u16>(reply, static_cast<u16>(out_w));
+		AppendProbeValue<u16>(reply, static_cast<u16>(out_h));
+		AppendProbeValue<u32>(reply, static_cast<u32>(png->size()));
+		const size_t pos = reply.size();
+		reply.resize(pos + png->size());
+		std::memcpy(reply.data() + pos, png->data(), png->size());
+		return true;
+	}
+
+	void BuildGameInfoPayload(u64 session_epoch, u32 disc_crc, u32 current_crc, std::string_view serial,
+		std::string_view version, std::string_view title, std::string_view elf_path, std::vector<u8>& reply)
+	{
+		const std::string_view s_serial = ClampUtf8Bytes(serial, 64);
+		const std::string_view s_version = ClampUtf8Bytes(version, 64);
+		const std::string_view s_title = ClampUtf8Bytes(title, 255);
+		const std::string_view s_elf = ClampUtf8Bytes(elf_path, 1024);
+		AppendProbeValue<u64>(reply, session_epoch);
+		AppendProbeValue<u32>(reply, disc_crc);
+		AppendProbeValue<u32>(reply, current_crc);
+		AppendProbeValue<u16>(reply, static_cast<u16>(s_serial.size()));
+		AppendProbeValue<u16>(reply, static_cast<u16>(s_version.size()));
+		AppendProbeValue<u16>(reply, static_cast<u16>(s_title.size()));
+		AppendProbeValue<u16>(reply, static_cast<u16>(s_elf.size()));
+		AppendProbeBytes(reply, s_serial.data(), s_serial.size());
+		AppendProbeBytes(reply, s_version.data(), s_version.size());
+		AppendProbeBytes(reply, s_title.data(), s_title.size());
+		AppendProbeBytes(reply, s_elf.data(), s_elf.size());
+	}
+
+	bool ValidateFrameAdvanceRequest(std::span<const u8> args, FrameAdvanceParams& out_params,
+		ProbeErrorCode& out_err, std::string& out_msg)
+	{
+		out_params = {};
+		out_err = ProbeErrorCode::None;
+		out_msg.clear();
+		if (args.size() != 4)
+		{
+			out_err = ProbeErrorCode::InvalidArg;
+			out_msg = "FrameAdvance requires 4 argument bytes.";
+			return false;
+		}
+		const u16 num_frames = ReadProbeValue<u16>(args, 0);
+		const u8 flags = args[2];
+		const u8 reserved = args[3];
+		if (num_frames < 1 || num_frames > 600)
+		{
+			out_err = ProbeErrorCode::InvalidArg;
+			out_msg = "FrameAdvance num_frames must be in 1..600.";
+			return false;
+		}
+		if ((flags & ~0x01u) != 0)
+		{
+			out_err = ProbeErrorCode::InvalidArg;
+			out_msg = "FrameAdvance flags has unknown bits set.";
+			return false;
+		}
+		if (reserved != 0)
+		{
+			out_err = ProbeErrorCode::InvalidArg;
+			out_msg = "FrameAdvance reserved byte must be 0.";
+			return false;
+		}
+		out_params.num_frames = num_frames;
+		out_params.flags = flags;
+		return true;
+	}
+
+	FrameAdvanceAction StepFrameAdvanceState(bool post_vsync, u64 current_epoch, u64 start_epoch,
+		u32 current_non_empty_seq, u32 start_non_empty_seq, bool stop_on_non_empty_draw,
+		u32& remaining_frames, u16& vsyncs_seen)
+	{
+		if (current_epoch != start_epoch)
+			return FrameAdvanceAction::AbortEpochJump;
+
+		if (!post_vsync)
+		{
+			++vsyncs_seen;
+			if (remaining_frames > 0)
+				--remaining_frames;
+			if (remaining_frames == 0 || stop_on_non_empty_draw)
+				return FrameAdvanceAction::DeferToAfterVSync;
+			return FrameAdvanceAction::Continue;
+		}
+
+		if (stop_on_non_empty_draw && current_non_empty_seq != start_non_empty_seq)
+			return FrameAdvanceAction::PauseNonEmptyDraw;
+		if (remaining_frames == 0)
+			return FrameAdvanceAction::PauseCompleted;
+		return FrameAdvanceAction::Continue;
+	}
+
+	bool ShouldRunFrameAdvanceCancelCallback(u64 captured_gen, u64 current_gen, bool is_shutting_down)
+	{
+		return !is_shutting_down && captured_gen == current_gen;
+	}
+
+	bool IsClientSocketDisconnected(intptr_t sock)
+	{
+#ifdef _WIN32
+		const SOCKET s = static_cast<SOCKET>(sock);
+		if (s == INVALID_SOCKET)
+			return true;
+		WSAPOLLFD pfd{};
+		pfd.fd = s;
+		pfd.events = POLLRDNORM;
+		const int rc = WSAPoll(&pfd, 1, 0);
+		if (rc < 0)
+			return WSAGetLastError() != WSAEINTR;
+		if (rc == 0)
+			return false;
+		if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+			return true;
+		if ((pfd.revents & POLLRDNORM) != 0)
+		{
+			u_long avail = 0;
+			if (ioctlsocket(s, FIONREAD, &avail) == 0 && avail > 0)
+				return false;
+			char b = 0;
+			const int prc = recv(s, &b, 1, MSG_PEEK);
+			if (prc == 0)
+				return true;
+			if (prc == SOCKET_ERROR)
+				return WSAGetLastError() != WSAEINTR;
+		}
+		return false;
+#else
+		const int fd = static_cast<int>(sock);
+		if (fd < 0)
+			return true;
+		struct pollfd pfd{};
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		const int rc = poll(&pfd, 1, 0);
+		if (rc < 0)
+			return errno != EINTR;
+		if (rc == 0)
+			return false;
+		if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+			return true;
+		if ((pfd.revents & POLLIN) != 0)
+		{
+			char b = 0;
+			const ssize_t prc = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+			if (prc == 0)
+				return true;
+			if (prc < 0)
+				return errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+		}
+		return false;
+#endif
+	}
+
+	bool IsFrameAdvanceWaitActive()
+	{
+		return s_frame_advance_active.load(std::memory_order_acquire);
+	}
+
+	u64 GetVmControlGen()
+	{
+		return s_vm_control_gen.load(std::memory_order_acquire);
+	}
+
+	u64 BumpVmControlGen()
+	{
+		return s_vm_control_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+	}
+
+	void SetActiveFrameAdvanceWaiter(std::shared_ptr<FrameAdvanceWaiter> waiter)
+	{
+		const std::lock_guard lock(s_frame_advance_mutex);
+		s_active_frame_advance = std::move(waiter);
+		s_frame_advance_active.store(s_active_frame_advance != nullptr, std::memory_order_release);
+		if (s_active_frame_advance)
+			BumpVmControlGen();
+	}
+
+	void ClearActiveFrameAdvanceWaiter(const FrameAdvanceWaiter* expected)
+	{
+		const std::lock_guard lock(s_frame_advance_mutex);
+		if (!expected || s_active_frame_advance.get() == expected)
+		{
+			s_active_frame_advance.reset();
+			s_frame_advance_active.store(false, std::memory_order_release);
+		}
+	}
+
+	void InterruptFrameAdvance(std::string_view reason, ProbeErrorCode code)
+	{
+		std::shared_ptr<FrameAdvanceWaiter> waiter;
+		{
+			const std::lock_guard lock(s_frame_advance_mutex);
+			waiter = std::move(s_active_frame_advance);
+			s_frame_advance_active.store(false, std::memory_order_release);
+			BumpVmControlGen();
+			if (!waiter)
+				return;
+			const std::lock_guard wlock(waiter->mutex);
+			if (!waiter->done && !waiter->cancelled)
+			{
+				waiter->cancelled = true;
+				waiter->error_code = code;
+				waiter->error_msg.assign(reason.data(), reason.size());
+				waiter->cv.notify_all();
+			}
+		}
+	}
+
+	FrameAdvanceAction StepFrameAdvanceOnVSync(u64 current_epoch)
+	{
+		const std::lock_guard lock(s_frame_advance_mutex);
+		std::shared_ptr<FrameAdvanceWaiter> waiter = s_active_frame_advance;
+		if (!waiter)
+			return FrameAdvanceAction::Continue;
+		const std::lock_guard wlock(waiter->mutex);
+		if (waiter->done || waiter->cancelled)
+			return FrameAdvanceAction::Continue;
+		const FrameAdvanceAction action = StepFrameAdvanceState(
+			false, current_epoch, waiter->start_epoch, 0u, 0u, waiter->stop_on_non_empty_draw,
+			waiter->remaining_frames, waiter->vsyncs_seen);
+		if (action == FrameAdvanceAction::AbortEpochJump)
+		{
+			waiter->done = true;
+			waiter->error_code = ProbeErrorCode::CorruptOrInvalidState;
+			waiter->error_msg = "FrameAdvance interrupted by epoch change.";
+			s_active_frame_advance.reset();
+			s_frame_advance_active.store(false, std::memory_order_release);
+			BumpVmControlGen();
+			waiter->cv.notify_all();
+		}
+		return action;
+	}
+
+	FrameAdvanceAction CheckFrameAdvancePostVSync(u64 current_epoch, u32 current_non_empty_seq, bool counter_is_zero)
+	{
+		const std::lock_guard lock(s_frame_advance_mutex);
+		std::shared_ptr<FrameAdvanceWaiter> waiter = s_active_frame_advance;
+		if (!waiter)
+			return FrameAdvanceAction::Continue;
+		const std::lock_guard wlock(waiter->mutex);
+		if (waiter->done || waiter->cancelled)
+			return FrameAdvanceAction::Continue;
+		if (counter_is_zero)
+			waiter->remaining_frames = 0;
+		const FrameAdvanceAction action = StepFrameAdvanceState(
+			true, current_epoch, waiter->start_epoch, current_non_empty_seq, waiter->start_non_empty_seq,
+			waiter->stop_on_non_empty_draw, waiter->remaining_frames, waiter->vsyncs_seen);
+		if (action == FrameAdvanceAction::AbortEpochJump)
+		{
+			waiter->done = true;
+			waiter->error_code = ProbeErrorCode::CorruptOrInvalidState;
+			waiter->error_msg = "FrameAdvance interrupted by epoch change.";
+			s_active_frame_advance.reset();
+			s_frame_advance_active.store(false, std::memory_order_release);
+			BumpVmControlGen();
+			waiter->cv.notify_all();
+		}
+		return action;
+	}
+
+	void NotifyFrameAdvanceFinished(u8 stop_reason, u32 pause_vsync_frame, u32 latest_frame_seq)
+	{
+		const std::lock_guard lock(s_frame_advance_mutex);
+		std::shared_ptr<FrameAdvanceWaiter> waiter = std::move(s_active_frame_advance);
+		s_frame_advance_active.store(false, std::memory_order_release);
+		BumpVmControlGen();
+		if (!waiter)
+			return;
+		const std::lock_guard wlock(waiter->mutex);
+		if (!waiter->done && !waiter->cancelled)
+		{
+			waiter->stop_reason = stop_reason;
+			waiter->pause_vsync_frame = pause_vsync_frame;
+			waiter->latest_frame_seq = latest_frame_seq;
+			waiter->done = true;
+			waiter->cv.notify_all();
+		}
 	}
 
 	void BuildSPU2ProbeStatusPayload(std::vector<u8>& reply)
@@ -3117,6 +3470,376 @@ namespace PINEServer
 			MakeOkIPC(reply, size);
 			return {static_cast<int>(size), std::move(reply)};
 		}
+		if (op == ProbeOpcode::ReadGSPrimFrame || op == ProbeOpcode::ReadGSPrimRingFrame)
+		{
+			if (command.size() != 1)
+			{
+				SetLastProbeError(ProbeErrorCode::InvalidArg, op_byte,
+					op == ProbeOpcode::ReadGSPrimFrame ? "ReadGSPrimFrame takes no arguments." : "ReadGSPrimRingFrame takes no arguments.",
+					GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+			if (!VMManager::HasValidVM())
+			{
+				SetLastProbeError(ProbeErrorCode::VmNotRunning, op_byte, "Virtual machine is not running.", GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+			std::vector<u8> reply(5);
+			ProbeErrorCode err = ProbeErrorCode::None;
+			std::string msg;
+			const bool ok = (op == ProbeOpcode::ReadGSPrimFrame) ?
+								BuildGSPrimFrameReply(reply, err, msg) :
+								BuildGSPrimRingFrameReply(reply, err, msg);
+			if (!ok)
+			{
+				SetLastProbeError(err, op_byte, msg.empty() ? "GS prim read failed." : msg, GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+			const u32 size = static_cast<u32>(reply.size());
+			MakeOkIPC(reply, size);
+			return {static_cast<int>(size), std::move(reply)};
+		}
+		if (op == ProbeOpcode::CaptureGSFrame)
+		{
+			if (command.size() != 6)
+			{
+				SetLastProbeError(ProbeErrorCode::InvalidArg, op_byte, "CaptureGSFrame requires 5 argument bytes.", GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+			const u8 flags = command[5];
+			if ((flags & ~0x03u) != 0)
+			{
+				SetLastProbeError(ProbeErrorCode::InvalidArg, op_byte, "CaptureGSFrame flags bits outside 0x03 are unsupported.", GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+			if (!VMManager::HasValidVM())
+			{
+				SetLastProbeError(ProbeErrorCode::VmNotRunning, op_byte, "Virtual machine is not running.", GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+			const auto args = command.subspan(1);
+			const u16 req_w = ReadProbeValue<u16>(args, 0);
+			const u16 req_h = ReadProbeValue<u16>(args, 2);
+			const bool apply_aspect = (flags & 0x01u) != 0;
+			const bool crop_borders = (flags & 0x02u) != 0;
+
+			struct CaptureSnapshotRequest
+			{
+				std::mutex mutex;
+				std::condition_variable completed;
+				bool done = false;
+				bool cancelled = false;
+				bool snap_ok = false;
+				bool no_frame = false;
+				u32 out_w = 0;
+				u32 out_h = 0;
+				std::vector<u32> pixels;
+			};
+			auto request = std::make_shared<CaptureSnapshotRequest>();
+			{
+				const std::lock_guard cleanup_lock(s_cleanup_mutex);
+				if (s_end.load(std::memory_order_acquire))
+				{
+					SetLastProbeError(ProbeErrorCode::VmNotRunning, op_byte, "PINE server is shutting down.", GetSessionEpoch());
+					return {5, MakeFailIPC(s_ret_buffer)};
+				}
+				s_cancel_inflight_command = [request] {
+					const std::lock_guard lock(request->mutex);
+					request->cancelled = true;
+					request->completed.notify_all();
+				};
+			}
+			Host::RunOnCPUThread([request, req_w, req_h, apply_aspect, crop_borders] {
+				{
+					const std::lock_guard lock(request->mutex);
+					if (request->cancelled || s_end.load(std::memory_order_acquire))
+						return;
+				}
+				u32 out_w = 0;
+				u32 out_h = 0;
+				std::vector<u32> pixels;
+				bool no_frame = false;
+				const bool snap_ok = MTGS::SaveMemorySnapshot(
+					req_w, req_h, apply_aspect, crop_borders,
+					&out_w, &out_h, &pixels,
+					0xFF000000u, &no_frame);
+				{
+					const std::lock_guard lock(request->mutex);
+					if (request->cancelled || s_end.load(std::memory_order_acquire))
+						return;
+					request->snap_ok = snap_ok;
+					request->no_frame = no_frame;
+					request->out_w = out_w;
+					request->out_h = out_h;
+					request->pixels = std::move(pixels);
+					request->done = true;
+					request->completed.notify_one();
+				}
+			});
+
+			std::unique_lock lock(request->mutex);
+			const bool finished = request->completed.wait_for(lock, std::chrono::milliseconds(8000), [&request] {
+				return request->done || request->cancelled || s_end.load(std::memory_order_acquire);
+			});
+			const bool done = request->done;
+			const bool shutdown_now = s_end.load(std::memory_order_acquire) || request->cancelled;
+			if (!done)
+				request->cancelled = true;
+			lock.unlock();
+			{
+				const std::lock_guard cleanup_lock(s_cleanup_mutex);
+				s_cancel_inflight_command = nullptr;
+			}
+			if (!finished || !done)
+			{
+				SetLastProbeError(
+					shutdown_now ? ProbeErrorCode::VmNotRunning : ProbeErrorCode::Timeout,
+					op_byte,
+					shutdown_now ? "PINE server is shutting down." : "Timed out waiting for GS snapshot on CPU thread.",
+					GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+
+			std::vector<u8> reply(5);
+			ProbeErrorCode err = ProbeErrorCode::None;
+			std::string msg;
+			if (!EncodeCaptureGSFrameReply(request->snap_ok, request->no_frame, request->out_w, request->out_h,
+					std::move(request->pixels), MAX_IPC_RETURN_SIZE - 64, reply, err, msg))
+			{
+				SetLastProbeError(err, op_byte, msg.empty() ? "CaptureGSFrame failed." : msg, GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+			const u32 size = static_cast<u32>(reply.size());
+			MakeOkIPC(reply, size);
+			return {static_cast<int>(size), std::move(reply)};
+		}
+		if (op == ProbeOpcode::FrameAdvance)
+		{
+			FrameAdvanceParams params{};
+			ProbeErrorCode val_err = ProbeErrorCode::None;
+			std::string val_msg;
+			if (!ValidateFrameAdvanceRequest(command.subspan(1), params, val_err, val_msg))
+			{
+				SetLastProbeError(val_err, op_byte, val_msg, GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+			if (!VMManager::HasValidVM())
+			{
+				SetLastProbeError(ProbeErrorCode::VmNotRunning, op_byte, "Virtual machine is not running.", GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+
+			auto waiter = std::make_shared<FrameAdvanceWaiter>();
+			const u64 run_id = s_next_frame_advance_id.fetch_add(1, std::memory_order_relaxed);
+			{
+				const std::lock_guard cleanup_lock(s_cleanup_mutex);
+				if (s_end.load(std::memory_order_acquire))
+				{
+					SetLastProbeError(ProbeErrorCode::VmNotRunning, op_byte, "PINE server is shutting down.", GetSessionEpoch());
+					return {5, MakeFailIPC(s_ret_buffer)};
+				}
+				// Lock order invariant: s_cleanup_mutex -> waiter->mutex (never touch s_frame_advance_mutex here).
+				s_cancel_inflight_command = [waiter] {
+					const std::lock_guard wlock(waiter->mutex);
+					waiter->cancelled = true;
+					waiter->cv.notify_all();
+				};
+			}
+
+			Host::RunOnCPUThread([waiter, params, run_id] {
+				const bool has_vm = VMManager::HasValidVM();
+				const VMState vm_state = has_vm ? VMManager::GetState() : VMState::Shutdown;
+				const bool hardcore = has_vm && Achievements::IsHardcoreModeActive();
+				const bool need_gs_tap = (params.flags & 0x01u) != 0;
+				const bool gs_tap_on = GSProbeTap::IsEnabled();
+
+				bool started = false;
+				{
+					// Lock order invariant: s_frame_advance_mutex -> waiter->mutex.
+					const std::lock_guard flock(s_frame_advance_mutex);
+					const std::lock_guard wlock(waiter->mutex);
+					if (waiter->cancelled || s_end.load(std::memory_order_acquire))
+						return;
+					if (!has_vm)
+					{
+						waiter->error_code = ProbeErrorCode::VmNotRunning;
+						waiter->error_msg = "Virtual machine is not running.";
+						waiter->done = true;
+						waiter->cv.notify_all();
+						return;
+					}
+					if (vm_state != VMState::Paused)
+					{
+						waiter->error_code = ProbeErrorCode::UnsupportedInMode;
+						waiter->error_msg = "VM must be paused before calling FrameAdvance.";
+						waiter->done = true;
+						waiter->cv.notify_all();
+						return;
+					}
+					if (hardcore)
+					{
+						waiter->error_code = ProbeErrorCode::UnsupportedInMode;
+						waiter->error_msg = "FrameAdvance is disabled in Hardcore Mode.";
+						waiter->done = true;
+						waiter->cv.notify_all();
+						return;
+					}
+					if (need_gs_tap && !gs_tap_on)
+					{
+						waiter->error_code = ProbeErrorCode::UnsupportedInMode;
+						waiter->error_msg = "stop_on_non_empty_draw requires GS prim tap (0x93) to be enabled.";
+						waiter->done = true;
+						waiter->cv.notify_all();
+						return;
+					}
+					if (s_active_frame_advance)
+					{
+						waiter->error_code = ProbeErrorCode::Busy;
+						waiter->error_msg = "Another FrameAdvance request is already active.";
+						waiter->done = true;
+						waiter->cv.notify_all();
+						return;
+					}
+					waiter->run_id = run_id;
+					waiter->start_epoch = GetSessionEpoch();
+					waiter->start_non_empty_seq = GSProbeTap::GetLatestNonEmptyFrameSeq();
+					waiter->remaining_frames = params.num_frames;
+					waiter->vsyncs_seen = 0;
+					waiter->stop_on_non_empty_draw = need_gs_tap;
+					// Bump generation inside s_frame_advance_mutex before publishing so any server-side
+					// timeout/disconnect observing was_active==true captures the new gen and cannot be fenced out.
+					BumpVmControlGen();
+					s_active_frame_advance = waiter;
+					s_frame_advance_active.store(true, std::memory_order_release);
+					started = true;
+				}
+				if (started)
+				{
+					bool still_valid = false;
+					{
+						const std::lock_guard wlock(waiter->mutex);
+						still_valid = !waiter->cancelled && !s_end.load(std::memory_order_acquire);
+					}
+					if (still_valid)
+						VMManager::StartProbeFrameAdvance(params.num_frames, run_id);
+				}
+			});
+
+			const auto server_timeout = std::chrono::milliseconds(
+				std::clamp<int>(static_cast<int>(params.num_frames) * 50, 5000, 30000));
+			const auto deadline = std::chrono::steady_clock::now() + server_timeout;
+			bool disconnected = false;
+			while (!s_end.load(std::memory_order_acquire))
+			{
+				const auto now = std::chrono::steady_clock::now();
+				if (now >= deadline)
+					break;
+				const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+				const auto slice = std::min(std::chrono::milliseconds(50), std::max(std::chrono::milliseconds(1), remaining));
+				std::unique_lock wlock(waiter->mutex);
+				const bool signaled = waiter->cv.wait_for(wlock, slice, [&waiter] {
+					return waiter->done || waiter->cancelled || s_end.load(std::memory_order_acquire);
+				});
+				if (signaled)
+					break;
+				wlock.unlock();
+				if (s_end.load(std::memory_order_acquire))
+					break;
+				if (IsClientSocketDisconnected(static_cast<intptr_t>(s_msgsock)))
+				{
+					if (!s_end.load(std::memory_order_acquire))
+						disconnected = true;
+					break;
+				}
+			}
+			{
+				const std::lock_guard cleanup_lock(s_cleanup_mutex);
+				s_cancel_inflight_command = nullptr;
+			}
+
+			bool ok = false;
+			u8 stop_reason = 0;
+			u16 frames_elapsed = 0;
+			u32 vsync_frame = 0;
+			u32 latest_frame_seq = 0;
+			u64 session_epoch = 0;
+			ProbeErrorCode out_err = ProbeErrorCode::None;
+			std::string out_msg;
+			bool need_cancel_cb = false;
+			u64 captured_gen = 0;
+			{
+				const std::lock_guard flock(s_frame_advance_mutex);
+				const std::lock_guard wlock(waiter->mutex);
+				const bool was_active = (s_active_frame_advance.get() == waiter.get());
+				if (waiter->done && waiter->error_code == ProbeErrorCode::None && !waiter->cancelled)
+				{
+					ok = true;
+					stop_reason = waiter->stop_reason;
+					frames_elapsed = waiter->vsyncs_seen;
+					vsync_frame = waiter->pause_vsync_frame;
+					latest_frame_seq = waiter->latest_frame_seq;
+					session_epoch = waiter->start_epoch;
+				}
+				else if (waiter->done || (waiter->cancelled && waiter->error_code != ProbeErrorCode::None))
+				{
+					out_err = waiter->error_code;
+					out_msg = waiter->error_msg;
+				}
+				else
+				{
+					const bool shutdown_now = s_end.load(std::memory_order_acquire) || waiter->cancelled;
+					waiter->cancelled = true;
+					captured_gen = GetVmControlGen();
+					if (was_active)
+					{
+						s_active_frame_advance.reset();
+						s_frame_advance_active.store(false, std::memory_order_release);
+						need_cancel_cb = !shutdown_now;
+					}
+					if (shutdown_now)
+					{
+						out_err = ProbeErrorCode::VmNotRunning;
+						out_msg = "PINE server is shutting down.";
+					}
+					else if (disconnected)
+					{
+						out_err = ProbeErrorCode::IoError;
+						out_msg = "Client disconnected during FrameAdvance.";
+					}
+					else
+					{
+						out_err = ProbeErrorCode::Timeout;
+						out_msg = "Timed out waiting for FrameAdvance to complete.";
+					}
+				}
+			}
+			if (need_cancel_cb)
+			{
+				Host::RunOnCPUThread([captured_gen, run_id] {
+					if (!ShouldRunFrameAdvanceCancelCallback(captured_gen, GetVmControlGen(), s_end.load(std::memory_order_acquire)))
+						return;
+					VMManager::CancelFrameAdvance(run_id);
+					if (VMManager::GetState() == VMState::Running)
+						VMManager::PauseForProbeFrameAdvanceCancel();
+				});
+			}
+			if (!ok)
+			{
+				SetLastProbeError(out_err, op_byte, out_msg.empty() ? "FrameAdvance failed." : out_msg, GetSessionEpoch());
+				return {5, MakeFailIPC(s_ret_buffer)};
+			}
+
+			std::vector<u8> reply(5);
+			AppendProbeValue<u8>(reply, stop_reason);
+			AppendProbeValue<u8>(reply, 0);
+			AppendProbeValue<u16>(reply, frames_elapsed);
+			AppendProbeValue<u32>(reply, vsync_frame);
+			AppendProbeValue<u32>(reply, latest_frame_seq);
+			AppendProbeValue<u64>(reply, session_epoch);
+			const u32 size = static_cast<u32>(reply.size());
+			MakeOkIPC(reply, size);
+			return {static_cast<int>(size), std::move(reply)};
+		}
 
 		const size_t max_cmd_size =
 			(op == ProbeOpcode::WriteMemoryBulk) ? (MAX_IPC_SIZE - 4) :
@@ -3172,7 +3895,7 @@ namespace PINEServer
 		const auto wait_ms =
 			(op == ProbeOpcode::SaveStateSync || op == ProbeOpcode::LoadStateSync) ? std::chrono::milliseconds(15000) :
 			((op == ProbeOpcode::SaveRamSnapshot || op == ProbeOpcode::LoadRamSnapshot) ? std::chrono::milliseconds(5000) :
-			((op == ProbeOpcode::CaptureGSFrame) ? std::chrono::milliseconds(3000) : std::chrono::milliseconds(2500)));
+			std::chrono::milliseconds(2500));
 		const bool finished = request->completed.wait_for(lock, wait_ms, [&request] {
 			return request->done || request->cancelled || s_end.load(std::memory_order_acquire);
 		});

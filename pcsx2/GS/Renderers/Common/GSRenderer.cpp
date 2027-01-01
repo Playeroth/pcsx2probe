@@ -579,10 +579,10 @@ void GSRenderer::EndPresentFrame()
 	ImGuiManager::NewFrame();
 }
 
-void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
+void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame, u32 vsync_frame)
 {
 	if (GSProbeTap::IsEnabled())
-		GSProbeTap::OnVSync(m_regs, g_perfmon.GetFrame(), idle_frame);
+		GSProbeTap::OnVSync(m_regs, vsync_frame, idle_frame);
 
 	if (GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
 	{
@@ -1075,11 +1075,15 @@ bool GSRenderer::IsIdleFrame() const
 }
 
 bool GSRenderer::SaveSnapshotToMemory(u32 window_width, u32 window_height, bool apply_aspect, bool crop_borders,
-	u32* width, u32* height, std::vector<u32>* pixels)
+	u32* width, u32* height, std::vector<u32>* pixels, u32 border_color, bool* out_no_frame)
 {
+	if (out_no_frame)
+		*out_no_frame = false;
 	GSTexture* const current = g_gs_device->GetCurrent();
 	if (!current)
 	{
+		if (out_no_frame)
+			*out_no_frame = true;
 		*width = 0;
 		*height = 0;
 		pixels->clear();
@@ -1140,7 +1144,7 @@ bool GSRenderer::SaveSnapshotToMemory(u32 window_width, u32 window_height, bool 
 				const u32 pad_x = (image_width - draw_width) / 2;
 				const u32 pad_y = (image_height - draw_height) / 2;
 				pixels->clear();
-				pixels->resize(image_width * image_height, 0);
+				pixels->resize(image_width * image_height, border_color);
 				*width = image_width;
 				*height = image_height;
 				StringUtil::StrideMemCpy(pixels->data() + pad_y * image_width + pad_x, image_width * sizeof(u32), dl->GetMapPointer(),

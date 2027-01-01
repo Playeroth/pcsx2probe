@@ -233,10 +233,12 @@ struct RingCmdPacket_Vsync
 
 	// must be 16 byte aligned
 	u32 registers_written;
-	u32 pad[3];
+	u32 vsync_frame;
+	u32 pad[2];
 };
+static_assert(sizeof(RingCmdPacket_Vsync) == 0x110);
 
-void MTGS::PostVsyncStart(bool registers_written)
+void MTGS::PostVsyncStart(bool registers_written, u32 vsync_frame)
 {
 	// Optimization note: Typically regset1 isn't needed.  The regs in that area are typically
 	// changed infrequently, usually during video mode changes.  However, on modern systems the
@@ -252,6 +254,7 @@ void MTGS::PostVsyncStart(bool registers_written)
 	remainder[1] = GSIMR._u32;
 	(GSRegSIGBLID&)remainder[2] = GSSIGLBLID;
 	remainder[4] = static_cast<u32>(registers_written);
+	reinterpret_cast<u32*>(&RingBuffer[(s_packet_writepos + 1) & RingBufferMask])[1] = vsync_frame;
 	s_packet_writepos = (s_packet_writepos + 2) & RingBufferMask;
 
 	SendDataPacket();
@@ -499,8 +502,9 @@ void MTGS::MainLoop()
 							((u32&)RingBuffer.Regs[0x1010]) = remainder[1];
 							((GSRegSIGBLID&)RingBuffer.Regs[0x1080]) = (GSRegSIGBLID&)remainder[2];
 
+							const u32 vsync_frame = reinterpret_cast<const u32*>(&RingBuffer[(datapos + 1) & RingBufferMask])[1];
 							// CSR & 0x2000; is the pageflip id.
-							GSvsync((((u32&)RingBuffer.Regs[0x1000]) & 0x2000) ? 0 : 1, remainder[4] != 0);
+							GSvsync((((u32&)RingBuffer.Regs[0x1000]) & 0x2000) ? 0 : 1, remainder[4] != 0, vsync_frame);
 
 							s_QueuedFrameCount.fetch_sub(1);
 							if (s_VsyncSignalListener.exchange(false))
@@ -1019,11 +1023,11 @@ void MTGS::ToggleSoftwareRendering()
 }
 
 bool MTGS::SaveMemorySnapshot(u32 window_width, u32 window_height, bool apply_aspect, bool crop_borders,
-	u32* width, u32* height, std::vector<u32>* pixels)
+	u32* width, u32* height, std::vector<u32>* pixels, u32 border_color, bool* out_no_frame)
 {
 	bool result = false;
-	RunOnGSThread([window_width, window_height, apply_aspect, crop_borders, width, height, pixels, &result]() {
-		result = GSSaveSnapshotToMemory(window_width, window_height, apply_aspect, crop_borders, width, height, pixels);
+	RunOnGSThread([window_width, window_height, apply_aspect, crop_borders, width, height, pixels, border_color, out_no_frame, &result]() {
+		result = GSSaveSnapshotToMemory(window_width, window_height, apply_aspect, crop_borders, width, height, pixels, border_color, out_no_frame);
 	});
 	WaitGS(false, false, false);
 	return result;

@@ -79,10 +79,12 @@ namespace PINEServer
 		LoadStateSync = 0xaf,
 		ReadMemoryBulk = 0xb0,
 		WriteMemoryBulk = 0xb1,
+		FrameAdvance = 0xb2,
+		GetGameInfo = 0xb3,
 	};
 
 	static_assert(
-		(static_cast<u8>(ProbeOpcode::WriteMemoryBulk) - static_cast<u8>(ProbeOpcode::ReadIOP32) + 1u) <= 64u,
+		(static_cast<u8>(ProbeOpcode::GetGameInfo) - static_cast<u8>(ProbeOpcode::ReadIOP32) + 1u) <= 64u,
 		"ProbeOpcode range must fit in u64 opcode_mask");
 
 	enum class ProbeErrorCode : u16
@@ -124,6 +126,42 @@ namespace PINEServer
 		CAP_SPEED_CONTROL = 1ULL << 15,
 		CAP_SYNC_SAVESTATE = 1ULL << 16,
 		CAP_BULK_MEMORY = 1ULL << 17,
+		CAP_FRAME_ADVANCE = 1ULL << 18,
+		CAP_GAME_INFO = 1ULL << 19,
+	};
+
+	enum class FrameAdvanceAction : u8
+	{
+		Continue = 0,
+		DeferToAfterVSync = 1,
+		PauseCompleted = 2,
+		PauseNonEmptyDraw = 3,
+		AbortEpochJump = 4,
+	};
+
+	struct FrameAdvanceParams
+	{
+		u16 num_frames = 0;
+		u8 flags = 0;
+	};
+
+	struct FrameAdvanceWaiter
+	{
+		std::mutex mutex;
+		std::condition_variable cv;
+		u64 run_id = 0;
+		u64 start_epoch = 0;
+		u32 start_non_empty_seq = 0;
+		u32 remaining_frames = 0;
+		u16 vsyncs_seen = 0;
+		bool stop_on_non_empty_draw = false;
+		bool done = false;
+		bool cancelled = false;
+		u8 stop_reason = 0;
+		u32 pause_vsync_frame = 0;
+		u32 latest_frame_seq = 0;
+		ProbeErrorCode error_code = ProbeErrorCode::None;
+		std::string error_msg;
 	};
 
 	struct RingRamRange
@@ -185,6 +223,30 @@ namespace PINEServer
 	void ComputeWriteIOPCodeClearRange(u32 offset, u32& out_start, u32& out_dwords);
 	void BuildProbeCapabilitiesPayload(std::vector<u8>& reply);
 	void BuildSPU2ProbeStatusPayload(std::vector<u8>& reply);
+	bool BuildGSPrimFrameReply(std::vector<u8>& reply, ProbeErrorCode& out_err, std::string& out_msg);
+	bool BuildGSPrimRingFrameReply(std::vector<u8>& reply, ProbeErrorCode& out_err, std::string& out_msg);
+	bool EncodeCaptureGSFrameReply(bool snap_ok, bool no_frame, u32 out_w, u32 out_h, std::vector<u32> pixels,
+		size_t max_reply_bytes, std::vector<u8>& reply, ProbeErrorCode& out_err, std::string& out_msg);
+	void BuildGameInfoPayload(u64 session_epoch, u32 disc_crc, u32 current_crc, std::string_view serial,
+		std::string_view version, std::string_view title, std::string_view elf_path, std::vector<u8>& reply);
+
+	bool ValidateFrameAdvanceRequest(std::span<const u8> args, FrameAdvanceParams& out_params,
+		ProbeErrorCode& out_err, std::string& out_msg);
+	FrameAdvanceAction StepFrameAdvanceState(bool post_vsync, u64 current_epoch, u64 start_epoch,
+		u32 current_non_empty_seq, u32 start_non_empty_seq, bool stop_on_non_empty_draw,
+		u32& remaining_frames, u16& vsyncs_seen);
+	bool ShouldRunFrameAdvanceCancelCallback(u64 captured_gen, u64 current_gen, bool is_shutting_down);
+	bool IsClientSocketDisconnected(intptr_t sock);
+
+	bool IsFrameAdvanceWaitActive();
+	u64 GetVmControlGen();
+	u64 BumpVmControlGen();
+	void SetActiveFrameAdvanceWaiter(std::shared_ptr<FrameAdvanceWaiter> waiter);
+	void ClearActiveFrameAdvanceWaiter(const FrameAdvanceWaiter* expected);
+	void InterruptFrameAdvance(std::string_view reason, ProbeErrorCode code = ProbeErrorCode::CorruptOrInvalidState);
+	FrameAdvanceAction StepFrameAdvanceOnVSync(u64 current_epoch);
+	FrameAdvanceAction CheckFrameAdvancePostVSync(u64 current_epoch, u32 current_non_empty_seq, bool counter_is_zero);
+	void NotifyFrameAdvanceFinished(u8 stop_reason, u32 pause_vsync_frame, u32 latest_frame_seq);
 
 	bool IsInitialized();
 	int GetSlot();
